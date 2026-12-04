@@ -45,6 +45,24 @@ log = structlog.get_logger(__name__)
 
 router = Router()
 
+# Where Telegram delivered the login code (auth.SentCode.type) — said to the
+# user, so "code sent but nothing came" can be told apart from a wrong place.
+_CODE_DELIVERY = {
+    "SentCodeTypeApp": (
+        "Look in the <b>Telegram</b> service chat (blue check) "
+        "on any device where you are logged in — not in SMS."
+    ),
+    "SentCodeTypeSms": "It was sent by <b>SMS</b>.",
+    "SentCodeTypeFirebaseSms": "It was sent by <b>SMS</b>.",
+    "SentCodeTypeSmsWord": "It was sent by <b>SMS</b>.",
+    "SentCodeTypeSmsPhrase": "It was sent by <b>SMS</b>.",
+    "SentCodeTypeEmailCode": "It was sent to your <b>login email</b>.",
+    "SentCodeTypeFragmentSms": "It was sent via <b>Fragment</b> (fragment.com).",
+    "SentCodeTypeCall": "Telegram will <b>call</b> you and dictate it.",
+    "SentCodeTypeFlashCall": "It comes as a <b>missed call</b> number.",
+    "SentCodeTypeMissedCall": "It is the last digits of a <b>missed call</b> number.",
+}
+
 
 class AuthStates(StatesGroup):
     waiting_contact = State()
@@ -169,8 +187,29 @@ async def on_contact_shared(message: Message, state: FSMContext):
     except Exception:
         pass
 
+    code_type = type(getattr(result, "type", None)).__name__
+    next_type = type(getattr(result, "next_type", None)).__name__
+    log.info(
+        "send_code_ok",
+        phone_hash=hash_phone(phone),
+        code_type=code_type,
+        next_type=next_type,
+        timeout=getattr(result, "timeout", None),
+    )
+
+    if code_type == "SentCodeTypeSetUpEmailRequired":
+        await message.answer(
+            "⚠️ Telegram did not send a code: it requires a login email "
+            "on your account first.\n\n"
+            "Open Telegram → Settings → Privacy and Security → Login Email, "
+            "set it up, then press /start again."
+        )
+        await state.clear()
+        return
+
+    where = _CODE_DELIVERY.get(code_type, "Check your Telegram notifications.")
     await message.answer(
-        "✅ Code sent! Check your Telegram notifications.\n\n"
+        f"✅ Code sent! {where}\n\n"
         "⚠️ <b>IMPORTANT:</b> Enter the code <b>in reverse order</b>!\n"
         "Example: if you got <code>12345</code>, type <code>54321</code>\n\n"
         "This prevents Telegram from blocking the login.",
