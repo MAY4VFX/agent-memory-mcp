@@ -7,18 +7,25 @@ Flow:
 4. User enters code in chat
 5. (Optional) 2FA password
 6. Session saved encrypted to DB
+
+Alternative to 2–4: "🔳 Log in with QR" — the bot shows a QR, the user scans it
+in Telegram → Settings → Devices → Link Desktop Device. No login code message
+is involved, so it works when Telegram reports "code sent" but never delivers.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 
+import segno
 import structlog
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -64,10 +71,40 @@ _CODE_DELIVERY = {
 }
 
 
+QR_BUTTON = "🔳 Log in with QR"
+QR_TOTAL_SECONDS = 180  # QR tokens live ~30 s; we refresh them for this long
+
+# Running QR-login waits, one per Telegram user (a new attempt cancels the old).
+_qr_tasks: dict[int, asyncio.Task] = {}
+
+
 class AuthStates(StatesGroup):
     waiting_contact = State()
     waiting_code = State()
     waiting_2fa = State()
+    waiting_qr = State()
+
+
+def _new_client(session_string: str = "") -> TelegramClient:
+    proxy = None
+    if settings.telegram_proxy:
+        from python_socks import ProxyType
+        url = settings.telegram_proxy
+        host = url.split("://")[1].split(":")[0]
+        port = int(url.split(":")[-1])
+        proxy = (ProxyType.SOCKS5, host, port)
+    return TelegramClient(
+        StringSession(session_string),
+        settings.telegram_api_id,
+        settings.telegram_api_hash,
+        proxy=proxy,
+    )
+
+
+def _cancel_qr(user_id: int) -> None:
+    task = _qr_tasks.pop(user_id, None)
+    if task and not task.done():
+        task.cancel()
 
 
 async def _start_auth_flow(message: Message, state: FSMContext) -> None:
@@ -81,9 +118,11 @@ async def _start_auth_flow(message: Message, state: FSMContext) -> None:
         )
         return
 
+    _cancel_qr(message.chat.id)
     kb = ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📱 Share Contact", request_contact=True)],
+            [KeyboardButton(text=QR_BUTTON)],
             [KeyboardButton(text="❌ Cancel")],
         ],
         resize_keyboard=True,
@@ -92,7 +131,8 @@ async def _start_auth_flow(message: Message, state: FSMContext) -> None:
     await message.answer(
         "📱 <b>Connect your Telegram account</b>\n\n"
         "This lets me read your channels and groups.\n"
-        "Press the button below to share your phone number:",
+        "Press the button below to share your phone number,\n"
+        "or log in with a QR code from another device (no code message needed):",
         reply_markup=kb,
     )
     await state.set_state(AuthStates.waiting_contact)
@@ -212,7 +252,8 @@ async def on_contact_shared(message: Message, state: FSMContext):
         f"✅ Code sent! {where}\n\n"
         "⚠️ <b>IMPORTANT:</b> Enter the code <b>in reverse order</b>!\n"
         "Example: if you got <code>12345</code>, type <code>54321</code>\n\n"
-        "This prevents Telegram from blocking the login.",
+        "This prevents Telegram from blocking the login.\n\n"
+        f"No code? Send /connect and choose <b>{QR_BUTTON}</b>.",
     )
     await state.set_state(AuthStates.waiting_code)
 
@@ -327,7 +368,7 @@ async def on_2fa_entered(message: Message, state: FSMContext, collector_pool: Co
     except Exception:
         pass
     data = await state.get_data()
-    phone = data["phone"]
+    phone = data.get("phone")  # None after QR login
     session_string = data["session_string"]
 
     proxy = None
@@ -348,6 +389,9 @@ async def on_2fa_entered(message: Message, state: FSMContext, collector_pool: Co
     try:
         await client.connect()
         await client.sign_in(password=password)
+        if not phone:
+            me = await client.get_me()
+            phone = f"+{me.phone}" if me and me.phone else None
     except Exception as e:
         try:
             await client.disconnect()
@@ -366,6 +410,108 @@ async def on_2fa_entered(message: Message, state: FSMContext, collector_pool: Co
     await state.clear()
 
     from agent_memory_mcp.bot.handlers.forum import main_menu_kb
+    await message.answer(
+        "✅ <b>Telegram connected!</b>\n\n"
+        "Now I can read your channels and groups.\n"
+        "Add a source: press 📡 Sources or use MCP add_source tool.",
+        reply_markup=main_menu_kb(telegram_connected=True),
+    )
+
+
+@router.message(AuthStates.waiting_contact, F.text == QR_BUTTON)
+async def on_qr_login(message: Message, state: FSMContext, collector_pool: CollectorPool):
+    """Log in by QR instead of a login code."""
+    from agent_memory_mcp.bot.handlers.forum import main_menu_kb
+    user_id = message.from_user.id
+    _cancel_qr(user_id)
+    await state.set_state(AuthStates.waiting_qr)
+    await message.answer(
+        "🔳 <b>Log in with QR</b>\n\n"
+        "On your phone: Telegram → Settings → Devices → "
+        "<b>Link Desktop Device</b>, then scan the code below.\n"
+        "The code refreshes itself for 3 minutes.",
+        reply_markup=main_menu_kb(),
+    )
+    _qr_tasks[user_id] = asyncio.create_task(
+        _run_qr_login(message, state, collector_pool)
+    )
+
+
+async def _send_qr(message: Message, url: str, previous: Message | None) -> Message:
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="png", scale=8, border=2)
+    sent = await message.answer_photo(
+        BufferedInputFile(buf.getvalue(), filename="login-qr.png"),
+    )
+    if previous is not None:
+        try:
+            await previous.delete()
+        except Exception:
+            pass
+    return sent
+
+
+async def _run_qr_login(message: Message, state: FSMContext, collector_pool: CollectorPool) -> None:
+    from agent_memory_mcp.bot.handlers.forum import main_menu_kb
+    user_id = message.from_user.id
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + QR_TOTAL_SECONDS
+    client = _new_client()
+    photo: Message | None = None
+    try:
+        await client.connect()
+        qr = await client.qr_login()
+        while True:
+            photo = await _send_qr(message, qr.url, photo)
+            left = deadline - loop.time()
+            ttl = (qr.expires - qr.expires.now(qr.expires.tzinfo)).total_seconds()
+            try:
+                await qr.wait(timeout=max(1.0, min(left, ttl)))
+                break
+            except asyncio.TimeoutError:
+                if loop.time() >= deadline:
+                    await state.clear()
+                    await message.answer(
+                        "⌛ QR expired. Send /connect to try again.",
+                        reply_markup=main_menu_kb(),
+                    )
+                    return
+                await qr.recreate()
+
+        me = await client.get_me()
+        phone = f"+{me.phone}" if me and me.phone else None
+        final_session = client.session.save()
+    except SessionPasswordNeededError:
+        await state.update_data(session_string=client.session.save(), phone=None)
+        await state.set_state(AuthStates.waiting_2fa)
+        await message.answer(
+            "🔐 Two-factor authentication enabled.\nEnter your 2FA password:"
+        )
+        log.info("qr_login_2fa", telegram_id=user_id)
+        return
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.exception("qr_login_failed", telegram_id=user_id)
+        await state.clear()
+        await message.answer(f"❌ QR login failed: {e}", reply_markup=main_menu_kb())
+        return
+    finally:
+        if photo is not None:
+            try:
+                await photo.delete()
+            except Exception:
+                pass
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        if _qr_tasks.get(user_id) is asyncio.current_task():
+            _qr_tasks.pop(user_id, None)
+
+    await collector_pool.save_session(user_id, final_session, phone)
+    await state.clear()
+    log.info("qr_login_ok", telegram_id=user_id)
     await message.answer(
         "✅ <b>Telegram connected!</b>\n\n"
         "Now I can read your channels and groups.\n"

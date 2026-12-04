@@ -14,6 +14,7 @@ dependencies = [
     "aiogram>=3.15,<4",
     # Telegram collector
     "telethon>=1.37,<2",
+    "segno>=1.6",  # QR login image
     "cryptg>=0.4",
     # Database
     "sqlalchemy[asyncio]>=2.0,<3",
