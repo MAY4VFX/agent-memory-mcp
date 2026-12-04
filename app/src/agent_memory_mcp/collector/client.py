@@ -625,7 +625,12 @@ class TelegramCollector:
                 min(CHUNK_SIZE, remaining) if remaining is not None else CHUNK_SIZE
             )
             chunk: list[TelegramMessage] = []
-            last_msg_id: int | None = None
+            # Telegram's limit counts every item, MessageService (calls, pins,
+            # joins) included, while only Message lands in chunk. Pagination
+            # must follow the raw stream: comparing len(chunk) to batch_limit
+            # cut a 3000-item page with 2 service items short at 2998.
+            raw_count = 0
+            last_raw_id: int | None = None
             hit_date_limit = False
 
             # Retry loop for current chunk
@@ -633,6 +638,8 @@ class TelegramCollector:
             for flood_attempt in range(MAX_FLOOD_RETRIES):
                 try:
                     chunk = []
+                    raw_count = 0
+                    last_raw_id = None
                     async for msg in client.iter_messages(
                         entity,
                         limit=batch_limit,
@@ -640,14 +647,15 @@ class TelegramCollector:
                         offset_id=offset_id,
                         **iter_kwargs,
                     ):
-                        if not isinstance(msg, Message):
-                            continue
-
                         if since_date and msg.date and msg.date < since_date:
                             hit_date_limit = True
                             break
 
-                        last_msg_id = msg.id
+                        raw_count += 1
+                        last_raw_id = msg.id
+
+                        if not isinstance(msg, Message):
+                            continue
 
                         sender_info = extract_sender_info(msg)
 
@@ -721,13 +729,14 @@ class TelegramCollector:
                 remaining -= len(chunk)
 
             # Stop conditions
-            if hit_date_limit or not chunk or len(chunk) < batch_limit:
+            if hit_date_limit or not raw_count or raw_count < batch_limit:
                 break
             if remaining is not None and remaining <= 0:
                 break
 
-            # Advance offset to oldest message in chunk for next iteration
-            offset_id = last_msg_id or 0
+            # Advance offset to the oldest raw item (service ones included),
+            # so a page of only service messages still moves on.
+            offset_id = last_raw_id or 0
 
             log.info(
                 "fetch_chunk_done",
