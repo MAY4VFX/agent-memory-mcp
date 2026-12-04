@@ -344,8 +344,19 @@ class CollectorPool:
         await db_q.save_telegram_session(async_engine, telegram_id, encrypted, ph)
         log.info("session_saved", telegram_id=telegram_id)
 
-    async def remove_session(self, telegram_id: int) -> None:
-        """Disconnect and deactivate a user's session."""
+    async def remove_session(self, telegram_id: int, log_out: bool = False) -> None:
+        """Disconnect and deactivate a user's session.
+
+        log_out=True also ends the session on Telegram's side, so it disappears
+        from the user's Settings → Devices.
+        """
+        if log_out:
+            try:
+                collector = await self.get_collector(telegram_id)
+                if collector is not None:
+                    await collector.client.log_out()
+            except Exception:
+                log.warning("telegram_log_out_failed", telegram_id=telegram_id, exc_info=True)
         if telegram_id in self._collectors:
             try:
                 await self._collectors[telegram_id].client.disconnect()

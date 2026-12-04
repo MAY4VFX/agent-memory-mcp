@@ -31,7 +31,7 @@ log = structlog.get_logger(__name__)
 # Reply keyboard button texts (forum.main_menu_kb + auth flow keyboard).
 MENU_TEXTS = {
     "💰 Balance", "📡 Sources", "🔑 API Keys", "💎 Top Up", "📊 Usage", "❓ Help",
-    "📱 Connect Telegram", "❌ Cancel",
+    "📱 Connect Telegram", "🚪 Disconnect Telegram", "❌ Cancel",
 }
 
 

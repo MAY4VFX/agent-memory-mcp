@@ -141,6 +141,16 @@ async def main() -> None:
         except Exception:
             pass
         await asyncio.sleep(5)
+        try:
+            from aiogram.types import BotCommand
+            await bot.set_my_commands([
+                BotCommand(command="start", description="Main menu"),
+                BotCommand(command="connect", description="Connect Telegram (code or QR)"),
+                BotCommand(command="disconnect", description="Disconnect Telegram"),
+                BotCommand(command="help", description="What every button does"),
+            ])
+        except Exception:
+            log.warning("set_my_commands_failed", exc_info=True)
         log.info("bot_polling_start")
         # Start bot polling
         await dp.start_polling(bot)

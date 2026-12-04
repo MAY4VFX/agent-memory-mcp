@@ -518,3 +518,47 @@ async def _run_qr_login(message: Message, state: FSMContext, collector_pool: Col
         "Add a source: press 📡 Sources or use MCP add_source tool.",
         reply_markup=main_menu_kb(telegram_connected=True),
     )
+
+
+DISCONNECT_BUTTON = "🚪 Disconnect Telegram"
+
+
+@router.message(F.text == DISCONNECT_BUTTON)
+@router.message(Command("disconnect"))
+async def btn_disconnect_telegram(message: Message, state: FSMContext):
+    """Ask before logging the bot out of the user's Telegram account."""
+    await state.clear()
+    _cancel_qr(message.from_user.id)
+    session = await db_q.get_telegram_session(async_engine, message.from_user.id)
+    if not session:
+        from agent_memory_mcp.bot.handlers.forum import main_menu_kb
+        await message.answer("Telegram is not connected.", reply_markup=main_menu_kb())
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🚪 Yes, disconnect", callback_data="tg_logout:yes"),
+        InlineKeyboardButton(text="Cancel", callback_data="tg_logout:no"),
+    ]])
+    await message.answer(
+        "Disconnect your Telegram account?\n\n"
+        "I will log out of it (the session disappears from Settings → Devices) "
+        "and stop reading your channels. Already collected memory stays.",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data.startswith("tg_logout:"))
+async def cb_disconnect_telegram(callback: CallbackQuery, collector_pool: CollectorPool):
+    from agent_memory_mcp.bot.handlers.forum import main_menu_kb
+    if callback.data == "tg_logout:no":
+        await callback.message.edit_text("Cancelled.")
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+    await collector_pool.remove_session(user_id, log_out=True)
+    log.info("telegram_disconnected", telegram_id=user_id)
+    await callback.message.edit_text("🚪 Telegram disconnected.")
+    await callback.message.answer(
+        "Press 📱 Connect Telegram to link an account again.",
+        reply_markup=main_menu_kb(telegram_connected=False),
+    )
+    await callback.answer()

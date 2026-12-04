@@ -43,12 +43,15 @@ _MAIN = F.message_thread_id.is_(None)
 def main_menu_kb(telegram_connected: bool = False) -> ReplyKeyboardMarkup:
     """Persistent reply keyboard. Shows 📱 Connect or 📡 Sources depending on auth."""
     source_btn = KeyboardButton(text="📡 Sources") if telegram_connected else KeyboardButton(text="📱 Connect Telegram")
+    rows = [
+        [KeyboardButton(text="💰 Balance"), source_btn],
+        [KeyboardButton(text="🔑 API Keys"), KeyboardButton(text="💎 Top Up")],
+        [KeyboardButton(text="📊 Usage"), KeyboardButton(text="❓ Help")],
+    ]
+    if telegram_connected:
+        rows.append([KeyboardButton(text="🚪 Disconnect Telegram")])
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="💰 Balance"), source_btn],
-            [KeyboardButton(text="🔑 API Keys"), KeyboardButton(text="💎 Top Up")],
-            [KeyboardButton(text="📊 Usage"), KeyboardButton(text="❓ Help")],
-        ],
+        keyboard=rows,
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -681,9 +684,22 @@ async def btn_usage(message: Message):
 
 
 @router.message(F.text == "❓ Help")
+@router.message(Command("help"))
 async def btn_help(message: Message):
-    """Show help / integration guide."""
+    """Show help: every menu button, then the integration guide."""
     await message.answer(
+        "❓ <b>Menu buttons</b>\n\n"
+        "📱 <b>Connect Telegram</b> — link your account (phone code or QR) "
+        "so I can read your channels and groups\n"
+        "📡 <b>Sources</b> — channels and groups I read; add, remove, set sync\n"
+        "💰 <b>Balance</b> — your points\n"
+        "💎 <b>Top Up</b> — buy points\n"
+        "🔑 <b>API Keys</b> — keys for MCP / REST access\n"
+        "📊 <b>Usage</b> — what you spent and on what\n"
+        "🚪 <b>Disconnect Telegram</b> — log the bot out of your account\n"
+        "❓ <b>Help</b> — this message\n\n"
+        "Any other text you send starts a new chat with your memory.\n"
+        "The same actions are also in the ☰ menu: /start /connect /disconnect /help\n\n"
         "❓ <b>How to connect Agent Memory MCP</b>\n\n"
         "📎 <b>MCP (Claude Desktop / Cursor):</b>\n"
         "<code>pip install agent-memory-mcp</code>\n\n"
