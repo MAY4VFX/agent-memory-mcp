@@ -110,6 +110,53 @@ class ExtractorAllFailedTests(unittest.TestCase):
             asyncio.run(ex._extract_all(threads, schema, "d"))
 
 
+class OutageVsPoisonTests(unittest.IsolatedAsyncioTestCase):
+    async def _loop_once(self, healthy: bool):
+        calls = {"count": 0, "sleep": []}
+
+        async def fake_run(domain, is_running):
+            raise pb.ExtractionUnavailable("Extraction failed: all batches failed")
+
+        async def fake_count(failures, did):
+            calls["count"] += 1
+
+        state = {"n": 0}
+
+        def running():
+            state["n"] += 1
+            return state["n"] <= 1
+
+        class _E:
+            def begin(self):
+                class _C:
+                    async def __aenter__(s):
+                        res = SimpleNamespace(mappings=lambda: SimpleNamespace(
+                            first=lambda: {"id": "d", "pipeline_cursor": 5}))
+                        return SimpleNamespace(execute=AsyncMock(return_value=res))
+                    async def __aexit__(s, *a):
+                        return False
+                return _C()
+
+        async def fake_sleep(sec):
+            calls["sleep"].append(sec)
+
+        with patch.object(pb, "async_engine", _E()), patch.object(pb, "run_domain", fake_run), \
+             patch.object(pb, "_count_failure", fake_count), \
+             patch.object(pb, "llm_healthy", AsyncMock(return_value=healthy)), \
+             patch.object(pb.asyncio, "sleep", fake_sleep):
+            await pb.loop(running)
+        return calls
+
+    async def test_outage_waits_without_counting(self) -> None:
+        calls = await self._loop_once(healthy=False)
+        self.assertEqual(calls["count"], 0)
+        self.assertIn(pb.EXTRACTION_RETRY_SEC, calls["sleep"])
+
+    async def test_bad_chunk_with_healthy_llm_counts(self) -> None:
+        calls = await self._loop_once(healthy=True)
+        self.assertEqual(calls["count"], 1)
+
+
 class SttPauseTests(unittest.TestCase):
     def test_paused_owner_is_skipped_then_released(self) -> None:
         import time

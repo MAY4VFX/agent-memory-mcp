@@ -125,6 +125,26 @@ class ExtractionUnavailable(Exception):
 EXTRACTION_RETRY_SEC = 900
 
 
+async def llm_healthy() -> bool:
+    """Known-good tiny prompt on the extraction model.
+
+    Tells an outage (no balance, provider down) from a chunk whose content
+    makes every batch fail (content filter, parse errors): only the latter
+    may count toward skipping the chunk.
+    """
+    from agent_memory_mcp.config import settings
+    from agent_memory_mcp.llm.client import llm_call
+
+    try:
+        out = await asyncio.wait_for(
+            llm_call(settings.llm_tier1_model, [{"role": "user", "content": "Reply with: ok"}], max_tokens=5),
+            timeout=60,
+        )
+        return bool(out)
+    except Exception:
+        return False
+
+
 async def run_domain(domain: dict, is_running) -> bool:
     """Advance one source chunk by chunk. True when finished."""
     from agent_memory_mcp.models.messages import pg_row_to_processed
@@ -175,8 +195,24 @@ _SKIP = text("""
             ORDER BY telegram_msg_id ASC LIMIT :n
         ) c
     )
-    WHERE id = :did
+    WHERE id = :did AND pipeline_cursor = :cursor
 """)
+_CURSOR = text("SELECT pipeline_cursor FROM domains WHERE id = :did")
+
+
+async def _count_failure(failures: dict, did) -> None:
+    """Count a failed chunk at the source's *current* cursor; skip it at the cap."""
+    async with async_engine.begin() as conn:
+        cursor = (await conn.execute(_CURSOR, {"did": did})).scalar()
+    if cursor is None:
+        return
+    key = (did, cursor)
+    failures[key] = failures.get(key, 0) + 1
+    if failures[key] >= MAX_CHUNK_FAILURES:
+        async with async_engine.begin() as conn:
+            await conn.execute(_SKIP, {"did": did, "cursor": cursor, "n": CHUNK})
+        log.error("pipeline_backfill_chunk_skipped", domain_id=str(did), cursor=cursor)
+        failures.pop(key, None)
 MAX_CHUNK_FAILURES = 3
 
 
@@ -198,17 +234,20 @@ async def loop(is_running) -> None:
                 continue
             await run_domain(dict(row), is_running)
         except ExtractionUnavailable as e:
-            # LLM outage: not this chunk's fault — no skip counting, just wait.
-            log.warning("pipeline_backfill_waiting_for_llm", domain_id=str(row["id"]), error=str(e))
-            await asyncio.sleep(EXTRACTION_RETRY_SEC)
+            if not await llm_healthy():
+                # Outage: not this chunk's fault — no skip counting, just wait.
+                log.warning("pipeline_backfill_waiting_for_llm", domain_id=str(row["id"]), error=str(e))
+                await asyncio.sleep(EXTRACTION_RETRY_SEC)
+                continue
+            # LLM answers fine, this chunk doesn't: counts like any failure.
+            log.warning("pipeline_backfill_chunk_extraction_failed", domain_id=str(row["id"]), error=str(e))
+            await _count_failure(failures, row["id"])
+            await asyncio.sleep(120)
         except Exception:
             log.exception("pipeline_backfill_error")
             if row is not None:
-                key = (row["id"], row["pipeline_cursor"])
-                failures[key] = failures.get(key, 0) + 1
-                if failures[key] >= MAX_CHUNK_FAILURES:
-                    async with async_engine.begin() as conn:
-                        await conn.execute(_SKIP, {"did": row["id"], "cursor": row["pipeline_cursor"] or 0, "n": CHUNK})
-                    log.error("pipeline_backfill_chunk_skipped", domain_id=str(row["id"]), cursor=row["pipeline_cursor"])
-                    failures.pop(key, None)
+                try:
+                    await _count_failure(failures, row["id"])
+                except Exception:
+                    log.exception("pipeline_backfill_count_failed")
             await asyncio.sleep(120)
