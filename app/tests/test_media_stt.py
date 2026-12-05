@@ -47,5 +47,52 @@ class UploadNameTests(unittest.TestCase):
         self.assertEqual(media_stt.upload_name({"kind": "video", "mime_type": "x/y"}), "video.mp4")
 
 
+class DownloadGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Limits hold on the live message, not just on what was stored at sync."""
+
+    def _client(self, doc_id: int, size: int, chunks: list[bytes]):
+        from types import SimpleNamespace
+
+        doc = SimpleNamespace(id=doc_id)
+        msg = SimpleNamespace(media=object(), document=doc, photo=None,
+                              file=SimpleNamespace(size=size, duration=10))
+
+        class _C:
+            async def get_entity(self, peer):
+                return peer
+
+            async def get_messages(self, entity, ids):
+                return msg
+
+            async def iter_download(self, what):
+                for c in chunks:
+                    yield c
+
+        return _C()
+
+    def _row(self, file_id=1):
+        return {"channel_id": 5, "peer_type": "user", "channel_username": None,
+                "telegram_msg_id": 9, "media": {"file_id": file_id}}
+
+    async def test_replaced_file_is_refused(self) -> None:
+        with self.assertRaises(media_stt.MediaChanged):
+            await media_stt._download(self._client(2, 100, [b"x"]), self._row(1))
+
+    async def test_live_size_over_limit_is_refused(self) -> None:
+        with patch.object(media_stt.settings, "media_stt_max_mb", 1):
+            with self.assertRaises(media_stt.MediaChanged):
+                await media_stt._download(self._client(1, 5 * 1024 * 1024, [b"x"]), self._row())
+
+    async def test_download_is_cut_at_limit(self) -> None:
+        with patch.object(media_stt.settings, "media_stt_max_mb", 1):
+            chunks = [b"x" * 600_000, b"x" * 600_000]
+            with self.assertRaises(media_stt.MediaChanged):
+                await media_stt._download(self._client(1, 100, chunks), self._row())
+
+    async def test_ok_download(self) -> None:
+        data = await media_stt._download(self._client(1, 3, [b"ab", b"c"]), self._row())
+        self.assertEqual(data, b"abc")
+
+
 if __name__ == "__main__":
     unittest.main()

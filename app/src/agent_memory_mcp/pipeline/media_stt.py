@@ -131,8 +131,17 @@ async def transcribe(data: bytes, filename: str, mime: str | None) -> dict:
     return r.json()
 
 
+class MediaChanged(Exception):
+    """The message now holds a different or oversized file than was stored."""
+
+
 async def _download(client, row: dict) -> bytes | None:
-    """Fetch the message again by id and download its media to memory."""
+    """Fetch the message again by id and download its media to memory.
+
+    Limits are checked on the live message, not only on stored metadata:
+    a message can be edited to carry another file between sync and download.
+    The download itself is also cut off at the size limit.
+    """
     from agent_memory_mcp.collector.client import TelegramCollector
 
     wrap = TelegramCollector.__new__(TelegramCollector)
@@ -143,7 +152,23 @@ async def _download(client, row: dict) -> bytes | None:
     msg = await client.get_messages(entity, ids=row["telegram_msg_id"])
     if msg is None or not getattr(msg, "media", None):
         return None
-    return await client.download_media(msg, file=bytes)
+
+    obj = msg.document or msg.photo
+    stored_id = (row.get("media") or {}).get("file_id")
+    if stored_id is not None and getattr(obj, "id", None) != stored_id:
+        raise MediaChanged("file replaced since sync")
+    f = msg.file
+    reason = skip_reason({"size": getattr(f, "size", None), "duration": getattr(f, "duration", None)})
+    if reason:
+        raise MediaChanged(reason)
+
+    cap = settings.media_stt_max_mb * 1024 * 1024
+    buf = bytearray()
+    async for chunk in client.iter_download(msg.document):
+        buf.extend(chunk)
+        if len(buf) > cap:
+            raise MediaChanged(f"download exceeded {settings.media_stt_max_mb} MB")
+    return bytes(buf)
 
 
 async def _save(row: dict, media: dict, content: str) -> None:
