@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
+import time
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
@@ -56,7 +59,8 @@ _PENDING_SQL = text("""
       AND d.is_active
       AND COALESCE(d.media_ingest, d.peer_type IN ('user', 'chat'))
       AND NOT (d.owner_id = ANY(:skip_owners))
-    ORDER BY m.msg_date DESC
+    -- short first: a 2-hour call must not hold up today's voice notes
+    ORDER BY (COALESCE((m.media->>'duration')::numeric, 0) > 600), m.msg_date DESC
     LIMIT :n
 """)
 
@@ -93,7 +97,13 @@ class VisperUnavailable(Exception):
 
 
 def skip_reason(media: dict) -> str | None:
-    """Why this attachment is not worth sending to Visper, or None."""
+    """Why this attachment can't be transcribed at all, or None.
+
+    Only sanity caps (Telegram's own file limit, 4 h). Big files are fine:
+    the audio track is extracted with ffmpeg, so an 800 MB call recording
+    goes to Visper as ~30 MB of speech. Earlier 50 MB / 20 min caps skipped
+    exactly the valuable things — call recordings and shot reviews.
+    """
     size = media.get("size") or 0
     if size > settings.media_stt_max_mb * 1024 * 1024:
         return f"size {size // (1024 * 1024)} MB > {settings.media_stt_max_mb} MB"
@@ -125,33 +135,60 @@ def upload_name(media: dict) -> str:
     return f"{media.get('kind', 'audio')}.{ext}"
 
 
-async def transcribe(data: bytes, filename: str, mime: str | None) -> dict:
-    """Send bytes to Visper; returns {"text", "language", "duration"}."""
-    url = settings.visper_endpoint.rstrip("/") + "/v1/audio/transcriptions"
+async def transcribe(data: bytes, filename: str, mime: str | None, duration=None) -> dict:
+    """Send audio to Visper as an async task and poll for the result.
+
+    Returns {"text", "language", "duration"}. A long call takes Visper
+    minutes; the synchronous wait (600 s) would give up on it.
+    """
+    base = settings.visper_endpoint.rstrip("/")
     headers = {"X-API-Key": settings.visper_api_key, "X-User-Id": settings.visper_user_id}
     try:
         async with httpx.AsyncClient(timeout=660, trust_env=False) as http:
             r = await http.post(
-                url,
+                base + "/v1/audio/transcriptions",
                 headers=headers,
                 files={"file": (filename, data, mime or "application/octet-stream")},
-                data={"response_format": "json"},
+                data={"response_format": "json", "async": "true"},
             )
     except httpx.HTTPError as e:
         raise VisperUnavailable(str(e)) from e
+    await _raise_for_visper(r)
+    if r.status_code == 200:  # a Visper without the async flag answers inline
+        return r.json()
+    task_id = r.json()["task_id"]
+
+    # Turbo runs ~10-20x realtime; allow generous slack for a busy queue.
+    deadline = time.monotonic() + max(900, float(duration or 0) * 0.5 + 900)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(5)
+        try:
+            async with httpx.AsyncClient(timeout=30, trust_env=False) as http:
+                t = await http.get(f"{base}/v1/audio/tasks/{task_id}", headers=headers)
+        except httpx.HTTPError as e:
+            raise VisperUnavailable(str(e)) from e
+        await _raise_for_visper(t)
+        body = t.json()
+        status = body.get("status")
+        if status == "success":
+            return body["result"]
+        if status in ("failure", "revoked"):
+            raise ValueError(f"Visper task failed: {str(body.get('error'))[:200]}")
+    raise VisperUnavailable(f"Visper task {task_id} not finished in time")
+
+
+async def _raise_for_visper(r) -> None:
     if r.status_code == 429:
         raise VisperUnavailable(f"HTTP {r.status_code}: {r.text[:200]}")
     if r.status_code >= 500:
         # Visper answers 500 both when it is down and when this one file can't
-        # be decoded (e.g. a screen recording with no audio track). Treating
-        # the latter as "down" retried the same file forever and stalled the
-        # whole queue — ask /health which one it is.
+        # be decoded. Treating the latter as "down" retried the same file
+        # forever and stalled the whole queue — ask /health which one it is.
         if await visper_healthy():
-            raise ValueError(f"Visper could not process this file (HTTP {r.status_code}; no audio track?)")
+            raise ValueError(f"Visper could not process this file (HTTP {r.status_code})")
         raise VisperUnavailable(f"HTTP {r.status_code}: {r.text[:200]}")
-    if r.status_code != 200:
+    if r.status_code not in (200, 202):
         raise ValueError(f"Visper HTTP {r.status_code}: {r.text[:200]}")
-    return r.json()
 
 
 async def visper_healthy() -> bool:
@@ -167,12 +204,14 @@ class MediaChanged(Exception):
     """The message now holds a different or oversized file than was stored."""
 
 
-async def _download(client, row: dict) -> bytes | None:
-    """Fetch the message again by id and download its media to memory.
+async def _download(client, row: dict, dest: str) -> bool:
+    """Fetch the message again by id and download its media to `dest`.
 
-    Limits are checked on the live message, not only on stored metadata:
-    a message can be edited to carry another file between sync and download.
-    The download itself is also cut off at the size limit.
+    False if the message or its media is gone. Limits are checked on the
+    live message, not only on stored metadata: a message can be edited to
+    carry another file between sync and download. The download itself is
+    also cut off at the size limit. Goes to disk, not memory: a call
+    recording can be ~1 GB.
     """
     from agent_memory_mcp.collector.client import TelegramCollector
 
@@ -183,7 +222,7 @@ async def _download(client, row: dict) -> bytes | None:
     )
     msg = await client.get_messages(entity, ids=row["telegram_msg_id"])
     if msg is None or not getattr(msg, "media", None):
-        return None
+        return False
 
     obj = msg.document or msg.photo
     stored_id = (row.get("media") or {}).get("file_id")
@@ -195,12 +234,45 @@ async def _download(client, row: dict) -> bytes | None:
         raise MediaChanged(reason)
 
     cap = settings.media_stt_max_mb * 1024 * 1024
-    buf = bytearray()
-    async for chunk in client.iter_download(msg.document):
-        buf.extend(chunk)
-        if len(buf) > cap:
-            raise MediaChanged(f"download exceeded {settings.media_stt_max_mb} MB")
-    return bytes(buf)
+    written = 0
+    with open(dest, "wb") as out:
+        async for chunk in client.iter_download(msg.document):
+            written += len(chunk)
+            if written > cap:
+                raise MediaChanged(f"download exceeded {settings.media_stt_max_mb} MB")
+            out.write(chunk)
+    return True
+
+
+class NoAudioTrack(Exception):
+    """The file has no audio stream (e.g. a silent screen recording)."""
+
+
+async def extract_audio(src: str) -> bytes:
+    """Mono 16 kHz Opus of the first audio stream — what Whisper needs.
+
+    ~10 MB per hour of speech, so any call recording fits Visper's upload
+    limit. Raises NoAudioTrack when there is no audio stream.
+    """
+    dst = src + ".ogg"
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", src, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
+        "-c:a", "libopus", "-b:a", "24k", dst,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await proc.communicate()
+    try:
+        if proc.returncode != 0:
+            msg = err.decode(errors="replace")
+            if "matches no streams" in msg or "does not contain any stream" in msg:
+                raise NoAudioTrack()
+            raise ValueError(f"ffmpeg failed: {msg[-300:]}")
+        with open(dst, "rb") as fh:
+            return fh.read()
+    finally:
+        if os.path.exists(dst):
+            os.remove(dst)
 
 
 async def _save(row: dict, media: dict, content: str) -> None:
@@ -276,13 +348,28 @@ async def run_once(get_client: Callable[[dict], Awaitable[object | None]]) -> in
                     log.warning("media_stt_no_client", owner_id=row["owner_id"])
                     _no_session_until[row["owner_id"]] = time.monotonic() + _NO_SESSION_PAUSE
                     continue
-                data = await _download(client, row)
-                if data is None:
-                    media.update(stt="error", stt_reason="message or media gone", stt_at=now)
-                    await _save(row, media, row.get("content") or "")
-                    finished += 1
-                    continue
-                result = await transcribe(data, upload_name(media), media.get("mime_type"))
+                fd, path = tempfile.mkstemp(prefix="amm-stt-")
+                os.close(fd)
+                try:
+                    if not await _download(client, row, path):
+                        media.update(stt="error", stt_reason="message or media gone", stt_at=now)
+                        await _save(row, media, row.get("content") or "")
+                        finished += 1
+                        continue
+                    if media.get("kind") == "voice":
+                        with open(path, "rb") as fh:  # already Opus: send as is
+                            data, name, mime = fh.read(), upload_name(media), media.get("mime_type")
+                    else:
+                        data, name, mime = await extract_audio(path), "audio.ogg", "audio/ogg"
+                finally:
+                    os.remove(path)
+                result = await transcribe(data, name, mime, media.get("duration"))
+        except NoAudioTrack:
+            # Silent video: nothing to transcribe, and that's an answer, not an error.
+            media.update(stt="done", transcript="", stt_reason="no audio track", stt_at=now)
+            await _save(row, media, row.get("content") or "")
+            finished += 1
+            continue
         except VisperUnavailable as e:
             log.warning("media_stt_visper_unavailable", error=str(e))
             break  # whole batch waits for the next round

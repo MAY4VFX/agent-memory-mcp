@@ -78,8 +78,11 @@ class Settings(BaseSettings):
     visper_api_key: str = ""
     visper_user_id: str = "agent-memory"  # own lane in Visper's fair queue
     media_stt_lookback_days: int = 30
-    media_stt_max_mb: int = 50
-    media_stt_max_duration_sec: int = 1200
+    # Sanity caps only: Telegram's file limit and 4 h. Audio is extracted with
+    # ffmpeg, so big call recordings are fine (the old 50 MB / 20 min caps
+    # skipped exactly the valuable ones).
+    media_stt_max_mb: int = 4000
+    media_stt_max_duration_sec: int = 14400
     media_stt_batch: int = 10
     media_stt_interval: int = 60
 
@@ -90,7 +93,7 @@ class Settings(BaseSettings):
     pipeline_index_days: int = 30
     # Agent-side media (get_media signed links, issue #30 step 3)
     public_base_url: str = "https://agent.ai-vfx.com"
-    media_download_max_mb: int = 200
+    media_download_max_mb: int = 4000
 
     # --- Reranker (TEI) ---
     reranker_url: str = "http://compose-parse-haptic-microchip-b4gwl9-reranker-1:8001"
