@@ -80,6 +80,9 @@ domains = Table(
     # Непомеченный источник: его сообщения идут в /activity БЕЗ project-полей,
     # его лейблы не видны в /labels?type=project.
     Column("monitoring", Boolean, server_default="false"),
+    # Transcribe audio from this source (issue #30). NULL = default:
+    # on for private chats and groups, off for channels.
+    Column("media_ingest", Boolean, nullable=True),
     # Состав чата (issue #28): когда последний раз пытались стянуть участников
     # и с каким результатом. КРИТИЧНО различать "участников нет" (status=ok,
     # 0 строк в chat_participants) и "не смогли" (status=forbidden/error) —
@@ -151,7 +154,9 @@ messages = Table(
     Column("content_type", String(32), server_default="text"),
     Column("raw_json", JSONB),
     # Attachment metadata (kind, file id, mime, size, duration…), issue #30.
-    Column("media", JSONB),
+    # none_as_null: Python None must be SQL NULL, not JSON 'null' — the
+    # re-sync fill (coalesce) and "media IS NULL" checks rely on it.
+    Column("media", JSONB(none_as_null=True)),
     # Forward attribution — original author/channel, not the forwarder.
     Column("fwd_from_id", BigInteger),
     Column("fwd_from_name", String(255)),

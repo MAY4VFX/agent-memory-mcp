@@ -137,6 +137,7 @@ class SyncScheduler:
         # Owners whose chats need (re)classification after a new source's first
         # sync — drained once per loop so a folder of N chats classifies once.
         self._classify_pending: set = set()
+        self._media_stt_task: asyncio.Task | None = None  # issue #30
 
     def _spawn_incremental(self, domain: dict) -> asyncio.Task:
         """Start and retain one incremental sync until it finishes."""
@@ -350,6 +351,18 @@ class SyncScheduler:
             log.info("scheduler_recovery_done")
         except Exception:
             log.exception("scheduler_recovery_failed")
+
+        if settings.visper_endpoint:
+            from agent_memory_mcp.pipeline import media_stt
+
+            async def _stt_client(row: dict):
+                c = await self._get_collector_for_domain(row)
+                return getattr(c, "_client", c)  # TelegramCollector or raw client
+
+            self._media_stt_task = asyncio.create_task(
+                media_stt.loop(_stt_client, lambda: self._running),
+                name="media_stt",
+            )
 
         log.info("scheduler_entering_loop")
         while self._running:

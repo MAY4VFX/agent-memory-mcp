@@ -70,6 +70,19 @@ class Settings(BaseSettings):
     scheduler_collector_timeout: int = 120
     scheduler_fetch_timeout: int = 1800
 
+    # --- Media speech-to-text via Visper (issue #30, step 2) ---
+    # Empty endpoint = off. Audio of voice notes, round videos, audio and
+    # video from sources with media_ingest (default: private chats and groups,
+    # not channels) is transcribed and merged into the message text.
+    visper_endpoint: str = ""  # http://192.168.2.140:8585
+    visper_api_key: str = ""
+    visper_user_id: str = "agent-memory"  # own lane in Visper's fair queue
+    media_stt_lookback_days: int = 30
+    media_stt_max_mb: int = 50
+    media_stt_max_duration_sec: int = 1200
+    media_stt_batch: int = 10
+    media_stt_interval: int = 60
+
     # --- Reranker (TEI) ---
     reranker_url: str = "http://compose-parse-haptic-microchip-b4gwl9-reranker-1:8001"
 

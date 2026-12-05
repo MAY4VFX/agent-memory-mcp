@@ -99,5 +99,13 @@ class BulkInsertSqlTests(unittest.TestCase):
         self.assertIn("CASE WHEN", sql)
 
 
+
+class MediaNullTests(unittest.TestCase):
+    def test_none_media_is_sql_null(self) -> None:
+        from agent_memory_mcp.db.tables import messages
+
+        self.assertTrue(messages.c.media.type.none_as_null)
+
+
 if __name__ == "__main__":
     unittest.main()
