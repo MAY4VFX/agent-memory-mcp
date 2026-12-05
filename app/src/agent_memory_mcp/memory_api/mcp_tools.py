@@ -45,6 +45,13 @@ mcp = FastMCP(
         "SCOPING: Most tools accept a 'scope' parameter. Call list_scopes FIRST to discover "
         "valid values: \"all\" for everything, \"folder:Name\" for channel groups, \"@username\" "
         "for individual channels.\n\n"
+        "MEDIA: voice notes, round videos and video audio are transcribed on the "
+        "server (text is in `content`, `media.transcript_status`). Pictures, video "
+        "frames and documents are YOURS to look at: list_unprocessed_media → "
+        "get_media (photo comes back as an image, other files as a 15-min download "
+        "link) → save_media_analysis with what you saw/extracted, so it becomes "
+        "searchable for everyone using this memory. set_media_ingest turns server "
+        "transcription on/off per source.\n\n"
         "MANAGEMENT: add_source, list_sources, list_scopes, remove_source, list_folders, sync_status, check_telegram_auth\n\n"
         "PEOPLE: list_participants gives a chat's full membership (including silent "
         "members), distinct from authors seen in messages."
@@ -650,10 +657,16 @@ async def read_messages(message_ids: list[str], ctx: Context = None) -> str:
         Full message content with metadata (sender, sender_username, date,
         channel).
     """
+    owner_id = await _resolve_owner(ctx)
     if not message_ids:
         return _ok({"messages": []})
 
+    from agent_memory_mcp.memory_api.media import media_block
+
     rows = await db_q.get_messages_by_ids(async_engine, message_ids[:20])
+    # Only the caller's own sources: message ids must not open other users' chats.
+    owned = set(await service._resolve_scope(owner_id, "all"))
+    rows = [r for r in rows if r.get("domain_id") in owned]
 
     messages = [
         {
@@ -664,6 +677,7 @@ async def read_messages(message_ids: list[str], ctx: Context = None) -> str:
             "date": str(r["msg_date"]) if r.get("msg_date") else None,
             "channel_id": r.get("channel_id"),
             "telegram_msg_id": r.get("telegram_msg_id"),
+            "media": media_block(r),
         }
         for r in rows
     ]
@@ -808,4 +822,135 @@ async def list_participants(scope: str | None = None, ctx: Context = None) -> st
         result = await service.list_participants(owner_id=owner_id, scope=scope)
     except ScopeNotFound as e:
         return _scope_not_found_response(e)
+    return _ok(result)
+
+
+# =========================================================================
+# Media for agents (issue #30): the server transcribes audio; pictures,
+# frames and documents are looked at by the calling agent.
+# =========================================================================
+
+@mcp.tool()
+async def list_unprocessed_media(
+    scope: str = "all",
+    since: str | None = "30d",
+    kinds: list[str] | None = None,
+    limit: int = 50,
+    ctx: Context = None,
+):
+    """List media messages that no agent has analysed yet (newest first).
+
+    Args:
+        scope: "@channel", "folder:Name" or "all".
+        since: "7d", "1m", "2026-11-01" or null for all time. Default 30d.
+        kinds: subset of photo, video, video_note, document, voice, audio.
+            Default: photo, video, video_note, document (the visual ones —
+            audio is transcribed on the server).
+        limit: max items (default 50, max 200).
+
+    Returns:
+        items[] with id (pass to get_media), date, sender, source, caption and
+        `media` (kind, mime_type, size, duration, file_name, transcript_status).
+    """
+    from agent_memory_mcp.memory_api import media as M
+
+    owner_id = await _resolve_owner(ctx)
+    try:
+        domain_ids = await service._resolve_scope(owner_id, scope)
+    except ScopeNotFound as e:
+        return _scope_not_found_response(e)
+    wanted = [k for k in (kinds or list(M.VISUAL_KINDS)) if k in M.ALL_KINDS]
+    items = await M.list_unprocessed(
+        domain_ids, wanted, service._parse_since(since), max(1, min(int(limit or 50), 200)),
+    )
+    return _ok({"items": items, "count": len(items)})
+
+
+@mcp.tool()
+async def get_media(message_id: str, ctx: Context = None):
+    """Get a message's attachment to look at it yourself.
+
+    A photo (or an image file up to 5 MB) is returned inline as an image you
+    can see. Any other file (video, round video, voice, audio, document, big
+    image) comes as `download_url`, valid 15 minutes, streamed from Telegram —
+    download it with your own tools (curl, ffmpeg for frames, pdftotext…).
+    After analysing, call save_media_analysis so the result is searchable.
+
+    Args:
+        message_id: message UUID from fetch_messages / search / list_unprocessed_media.
+    """
+    from fastmcp.utilities.types import Image
+
+    from agent_memory_mcp.memory_api import media as M
+
+    owner_id = await _resolve_owner(ctx)
+    row = await M.get_owned_row(owner_id, message_id)
+    if row is None:
+        return _ok({"error": "not_found", "message": "No such message in your sources."})
+    if not row.get("media"):
+        return _ok({"error": "no_media", "message": "This message has no attachment (or it was stored before media metadata existed)."})
+    await _charge(ctx, 1, "get_media")
+    info = {
+        "id": message_id,
+        "media": M.media_block(row),
+        "content": (row.get("content") or "")[:2000],
+    }
+    try:
+        img = await M.inline_image(row)
+    except Exception as e:
+        log.warning("get_media_inline_failed", message_id=message_id, error=str(e))
+        img = None
+    if img is not None:
+        data, fmt = img
+        info["inline"] = "image below"
+        return [_ok(info, credits_used=1), Image(data=data, format=fmt)]
+    url, exp = M.signed_url(message_id)
+    info.update(download_url=url, expires_at=exp)
+    return _ok(info, credits_used=1)
+
+
+@mcp.tool()
+async def save_media_analysis(message_id: str, analysis: str, ctx: Context = None) -> str:
+    """Save what you saw in a message's attachment so it becomes searchable.
+
+    Write the useful content, not a caption: on-screen text, errors, numbers,
+    timecodes, shot names, what is shown and what is asked to change. It is
+    added to the message text as "[фото, разбор агента] …" (calling again
+    replaces your previous analysis) and re-indexed for search, the graph and
+    digests.
+
+    Args:
+        message_id: message UUID (from get_media / list_unprocessed_media).
+        analysis: your description / extracted text, up to 20 000 chars.
+    """
+    from agent_memory_mcp.memory_api import media as M
+
+    owner_id = await _resolve_owner(ctx)
+    row = await M.get_owned_row(owner_id, message_id)
+    if row is None:
+        return _ok({"error": "not_found", "message": "No such message in your sources."})
+    try:
+        result = await M.save_analysis(row, analysis)
+    except ValueError as e:
+        return _ok({"error": "invalid", "message": str(e)})
+    await _charge(ctx, 1, "save_media_analysis")
+    return _ok(result, credits_used=1)
+
+
+@mcp.tool()
+async def set_media_ingest(source_id: str, enabled: bool | None = None, ctx: Context = None) -> str:
+    """Turn server-side audio transcription on/off for one source.
+
+    Default (enabled=null): on for private chats and groups, off for channels.
+
+    Args:
+        source_id: source id from list_sources.
+        enabled: true / false, or null to return to the default.
+    """
+    from agent_memory_mcp.memory_api import media as M
+
+    owner_id = await _resolve_owner(ctx)
+    result = await M.set_media_ingest(owner_id, source_id, enabled)
+    if result is None:
+        return _ok({"error": "not_found", "message": "No such source."})
     return _ok(result)

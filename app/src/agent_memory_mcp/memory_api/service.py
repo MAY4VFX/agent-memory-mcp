@@ -11,6 +11,7 @@ from agent_memory_mcp.db import queries as db_q
 from agent_memory_mcp.db import queries_groups as db_g
 from agent_memory_mcp.db import queries_labels as db_ql
 from agent_memory_mcp.db.engine import async_engine
+from agent_memory_mcp.memory_api.media import media_block, media_ingest_on
 from agent_memory_mcp.models.messages import resolve_sender_label_from_row
 from agent_memory_mcp.storage.embedding_client import EmbeddingClient
 from agent_memory_mcp.storage.falkordb_client import FalkorDBStorage
@@ -137,6 +138,8 @@ async def list_sources(owner_id: int) -> list[dict]:
             "sync_enabled": bool(d.get("is_active", True)),
             "next_sync": str(d["next_sync_at"]) if d.get("next_sync_at") else None,
             "sync_frequency_minutes": d.get("sync_frequency_minutes"),
+            # server-side audio transcription (issue #30)
+            "media_ingest": media_ingest_on(d),
             # --- Observe Layer (does this source feed labels/workload?) ---
             # `monitoring` kept for back-compat with existing MCP consumers.
             "monitoring": bool(d.get("monitoring")),
@@ -930,6 +933,7 @@ async def fetch_messages(
             "reply_to_msg_id": r.get("reply_to_msg_id"),
             "channel_id": channel_id,
             "url": url or None,
+            "media": media_block(r),
         })
 
     next_cursor = None

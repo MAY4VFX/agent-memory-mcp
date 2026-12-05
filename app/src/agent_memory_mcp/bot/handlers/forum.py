@@ -328,6 +328,8 @@ async def _render_source_view(callback: CallbackQuery, source_id: str) -> None:
     name = f"@{domain['channel_username']}" if domain.get("channel_username") else domain.get("display_name", "?")
     synced = domain["last_synced_at"].strftime("%d.%m %H:%M") if domain.get("last_synced_at") else "not yet"
     monitoring = bool(domain.get("monitoring"))
+    from agent_memory_mcp.memory_api.media import media_ingest_on
+    media_on = media_ingest_on(domain)
     from agent_memory_mcp.bot.sync_frequency import fmt_freq, fmt_next
     from agent_memory_mcp.bot.sync_progress import current_status
     sync_line, _ = await current_status(domain)
@@ -340,13 +342,18 @@ async def _render_source_view(callback: CallbackQuery, source_id: str) -> None:
         f"Last synced: {synced}\n"
         f"Sync every: {fmt_freq(domain.get('sync_frequency_minutes'))} · next {fmt_next(domain.get('next_sync_at'))}\n"
         f"Sync: {sync_line}\n"
-        f"Observe Layer: {'✅ учитывается' if monitoring else '⬜ не учитывается'}"
+        f"Observe Layer: {'✅ учитывается' if monitoring else '⬜ не учитывается'}\n"
+        f"Transcribe audio: {'✅ on' if media_on else '⬜ off'}"
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text=("✅" if monitoring else "⬜") + " Observe Layer",
             callback_data=f"src:mon:{source_id}",
+        )],
+        [InlineKeyboardButton(
+            text=("✅" if media_on else "⬜") + " 🎙 Transcribe voice & video",
+            callback_data=f"src:media:{source_id}",
         )],
         [InlineKeyboardButton(text="⏱ Sync every…", callback_data=f"sfreq:{source_id}")],
         [InlineKeyboardButton(text="🔄 Refresh", callback_data=f"src:view:{source_id}")],
@@ -366,6 +373,22 @@ async def _render_source_view(callback: CallbackQuery, source_id: str) -> None:
 async def cb_source_view(callback: CallbackQuery):
     """View a single source — details + Observe Layer toggle + delete."""
     await _render_source_view(callback, callback.data.split(":", 2)[2])
+
+
+@router.callback_query(F.data.startswith("src:media:"))
+async def cb_source_media_ingest(callback: CallbackQuery):
+    """Тумблер серверной расшифровки голосовых/кружков/видео (domains.media_ingest, #30)."""
+    source_id = callback.data.split(":", 2)[2]
+    from agent_memory_mcp.memory_api.media import media_ingest_on, set_media_ingest
+    from agent_memory_mcp.db import queries as db_q
+    from uuid import UUID
+
+    domain = await db_q.get_domain(async_engine, UUID(source_id))
+    if not domain or domain["owner_id"] != callback.from_user.id:
+        await callback.answer("Source not found.", show_alert=True)
+        return
+    await set_media_ingest(callback.from_user.id, source_id, not media_ingest_on(domain))
+    await _render_source_view(callback, source_id)
 
 
 @router.callback_query(F.data.startswith("src:mon:"))

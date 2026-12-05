@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     media_stt_max_duration_sec: int = 1200
     media_stt_batch: int = 10
     media_stt_interval: int = 60
+    # Agent-side media (get_media signed links, issue #30 step 3)
+    public_base_url: str = "https://agent.ai-vfx.com"
+    media_download_max_mb: int = 200
 
     # --- Reranker (TEI) ---
     reranker_url: str = "http://compose-parse-haptic-microchip-b4gwl9-reranker-1:8001"

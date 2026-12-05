@@ -35,6 +35,52 @@ def _resolve_owner(api_key: dict, tg_id: int | None) -> int:
 
 # --- Free endpoints ---
 
+@router.get("/media/{message_id}")
+async def download_media(message_id: str, exp: int = Query(...), sig: str = Query(...)):
+    """Stream a message's file from Telegram via a signed link from get_media.
+
+    The HMAC signature over (message_id, exp) is the authorization: links are
+    minted only for the owner of the source and expire in 15 minutes.
+    Nothing is stored server-side.
+    """
+    from fastapi.responses import StreamingResponse
+
+    from agent_memory_mcp.memory_api import media as M
+
+    if not M.verify(message_id, exp, sig):
+        raise HTTPException(status_code=403, detail="link expired or invalid")
+    from sqlalchemy import text as _t
+    from agent_memory_mcp.db.engine import async_engine as _eng
+
+    async with _eng.begin() as conn:
+        row = (await conn.execute(M._ROW_SQL, {"id": UUID(message_id)})).mappings().first()
+    if row is None or not row.get("media"):
+        raise HTTPException(status_code=404, detail="no media")
+    row = dict(row)
+    m = row["media"]
+    gen = M.stream(row)
+    try:
+        first = await gen.__anext__()
+    except StopAsyncIteration:
+        raise HTTPException(status_code=404, detail="empty file")
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="message or media gone")
+    except ValueError as e:
+        raise HTTPException(status_code=413, detail=str(e))
+
+    async def body():
+        yield first
+        async for chunk in gen:
+            yield chunk
+
+    name = m.get("file_name") or f"{m.get('kind', 'file')}-{row['telegram_msg_id']}"
+    mime = m.get("mime_type") or ("image/jpeg" if m.get("kind") == "photo" else "application/octet-stream")
+    return StreamingResponse(body(), media_type=mime, headers={
+        "Content-Disposition": f'attachment; filename="{name}"',
+        "Cache-Control": "no-store",
+    })
+
+
 @router.get("/health", response_model=S.HealthResponse)
 async def health():
     return S.HealthResponse()
