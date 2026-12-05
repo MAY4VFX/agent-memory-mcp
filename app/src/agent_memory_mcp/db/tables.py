@@ -88,6 +88,8 @@ domains = Table(
     # Resumable chunked pipeline backfill (migration 028).
     Column("pipeline_cursor", BigInteger),
     Column("pipeline_done_at", DateTime(timezone=True)),
+    # Per-source index window (days); NULL = settings.pipeline_index_days.
+    Column("pipeline_index_days", Integer),
     # Состав чата (issue #28): когда последний раз пытались стянуть участников
     # и с каким результатом. КРИТИЧНО различать "участников нет" (status=ok,
     # 0 строк в chat_participants) и "не смогли" (status=forbidden/error) —

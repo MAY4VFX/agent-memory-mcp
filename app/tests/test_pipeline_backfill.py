@@ -160,6 +160,13 @@ class OutageVsPoisonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls["count"], 1)
 
 
+class IndexWindowTests(unittest.TestCase):
+    def test_override_and_default(self) -> None:
+        self.assertEqual(pb.index_days({"pipeline_index_days": 730}), 730)
+        self.assertEqual(pb.index_days({"pipeline_index_days": None}), pb.settings.pipeline_index_days)
+        self.assertEqual(pb.index_days({}), pb.settings.pipeline_index_days)
+
+
 class SttPauseTests(unittest.TestCase):
     def test_paused_owner_is_skipped_then_released(self) -> None:
         import time

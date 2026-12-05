@@ -73,6 +73,11 @@ _START = text("""
 """)
 
 
+def index_days(domain: dict) -> int:
+    """Index window for a source: its own override, else the global default."""
+    return domain.get("pipeline_index_days") or settings.pipeline_index_days
+
+
 async def start(domain_id) -> None:
     """Put a source into backfill from the beginning (no-op if already in it)."""
     async with async_engine.begin() as conn:
@@ -165,7 +170,7 @@ async def run_domain(domain: dict, is_running) -> bool:
 
     cursor = domain["pipeline_cursor"] or 0
     while is_running():
-        chunk = await _rows(_CHUNK, did=did, cursor=cursor, n=CHUNK, days=settings.pipeline_index_days)
+        chunk = await _rows(_CHUNK, did=did, cursor=cursor, n=CHUNK, days=index_days(domain))
         if not chunk:
             async with async_engine.begin() as conn:
                 await conn.execute(_FINISH, {"did": did})
@@ -202,13 +207,14 @@ _SKIP = text("""
     )
     WHERE id = :did AND pipeline_cursor = :cursor
 """)
-_CURSOR = text("SELECT pipeline_cursor FROM domains WHERE id = :did")
+_CURSOR = text("SELECT pipeline_cursor, pipeline_index_days FROM domains WHERE id = :did")
 
 
 async def _count_failure(failures: dict, did) -> None:
     """Count a failed chunk at the source's *current* cursor; skip it at the cap."""
     async with async_engine.begin() as conn:
-        cursor = (await conn.execute(_CURSOR, {"did": did})).scalar()
+        row = (await conn.execute(_CURSOR, {"did": did})).mappings().first()
+    cursor = row["pipeline_cursor"] if row else None
     if cursor is None:
         return
     key = (did, cursor)
@@ -216,7 +222,7 @@ async def _count_failure(failures: dict, did) -> None:
     if failures[key] >= MAX_CHUNK_FAILURES:
         async with async_engine.begin() as conn:
             await conn.execute(_SKIP, {"did": did, "cursor": cursor, "n": CHUNK,
-                                       "days": settings.pipeline_index_days})
+                                       "days": index_days(dict(row))})
         log.error("pipeline_backfill_chunk_skipped", domain_id=str(did), cursor=cursor)
         failures.pop(key, None)
 MAX_CHUNK_FAILURES = 3
