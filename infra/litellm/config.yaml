@@ -2,17 +2,21 @@ model_list:
   # === Tier 1: Extraction (NER, relation extraction, noise classification) ===
   - model_name: tier1/extraction
     litellm_params:
-      model: anthropic/claude-haiku-5-5
-      api_key: os.environ/ANTHROPIC_API_KEY
+      model: deepseek/deepseek-flash
+      api_key: os.environ/DEEPSEEK_API_KEY
+      # DeepSeek V4.1 thinks by default: 4x the output tokens. Off = old deepseek-chat behaviour.
+      extra_body:
+        thinking:
+          type: disabled
     model_info:
-      description: "Tier 1 primary: Claude Haiku 5.5 for extraction ($0.10/$0.50 per 1M, prompt <=100K)"
+      description: "Tier 1 primary: DeepSeek V4.1 Flash, thinking off ($0.15-0.30 in / $0.003-0.006 cached / $0.60-1.20 out; off-peak = half)"
 
   - model_name: tier1/extraction-fallback
     litellm_params:
-      model: deepseek/deepseek-flash
-      api_key: os.environ/DEEPSEEK_API_KEY
+      model: anthropic/claude-haiku-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
     model_info:
-      description: "Tier 1 fallback: DeepSeek V4.1 Flash ($0.30/$1.20 peak, half off-peak)"
+      description: "Tier 1 fallback: Claude Haiku 5.5 ($0.10/$0.50)"
 
   # === Tier 2: Reasoning (schema discovery, community summaries, HyDE) ===
   - model_name: tier2/reasoning
@@ -26,8 +30,12 @@ model_list:
     litellm_params:
       model: deepseek/deepseek-flash
       api_key: os.environ/DEEPSEEK_API_KEY
+      # DeepSeek V4.1 thinks by default: 4x the output tokens. Off = old deepseek-chat behaviour.
+      extra_body:
+        thinking:
+          type: disabled
     model_info:
-      description: "Tier 2 fallback: DeepSeek V4.1 Flash"
+      description: "Tier 2 fallback: DeepSeek V4.1 Flash, thinking off"
 
   # === Tier 3: Generation (answer synthesis) ===
   - model_name: tier3/answer

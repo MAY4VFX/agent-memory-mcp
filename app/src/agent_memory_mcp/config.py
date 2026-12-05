@@ -82,6 +82,12 @@ class Settings(BaseSettings):
     media_stt_max_duration_sec: int = 1200
     media_stt_batch: int = 10
     media_stt_interval: int = 60
+
+    # Big histories: the pipeline (vectors + graph, paid LLM) indexes only the
+    # last N days; older messages stay in Postgres for keyword search and
+    # fetch_messages. A source added with sync_depth "all" pulled 255k
+    # messages back to 2016 — indexing all of it costs real money.
+    pipeline_index_days: int = 30
     # Agent-side media (get_media signed links, issue #30 step 3)
     public_base_url: str = "https://agent.ai-vfx.com"
     media_download_max_mb: int = 200

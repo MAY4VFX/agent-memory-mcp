@@ -11,6 +11,8 @@ Now:
   telegram_msg_id, 0 = from the start);
 - this backfill discovers the schema from a recent sample if there is none,
   then runs run_incremental_ingestion over chunks ordered by telegram_msg_id,
+  only for the last settings.pipeline_index_days (older history stays in
+  Postgres: keyword search + fetch_messages, no paid LLM work),
   saving the cursor after each chunk — a restart resumes, not restarts;
 - the incremental sync keeps running meanwhile; for a source in backfill it
   only stores new messages and leaves the pipeline to this loop, which
@@ -25,6 +27,7 @@ from datetime import datetime, timezone
 import structlog
 from sqlalchemy import text
 
+from agent_memory_mcp.config import settings
 from agent_memory_mcp.db import queries
 from agent_memory_mcp.db.engine import async_engine
 
@@ -43,6 +46,7 @@ _PICK = text("""
 _CHUNK = text("""
     SELECT * FROM messages
     WHERE domain_id = :did AND telegram_msg_id > :cursor
+      AND msg_date >= now() - make_interval(days => :days)
     ORDER BY telegram_msg_id ASC
     LIMIT :n
 """)
@@ -51,7 +55,7 @@ _RECENT = text("""
     WHERE domain_id = :did
     ORDER BY telegram_msg_id DESC
     LIMIT :n
-""")
+""")  # schema sample: newest messages regardless of the index window
 _ADVANCE = text("""
     UPDATE domains
     SET pipeline_cursor = :cursor,
@@ -161,7 +165,7 @@ async def run_domain(domain: dict, is_running) -> bool:
 
     cursor = domain["pipeline_cursor"] or 0
     while is_running():
-        chunk = await _rows(_CHUNK, did=did, cursor=cursor, n=CHUNK)
+        chunk = await _rows(_CHUNK, did=did, cursor=cursor, n=CHUNK, days=settings.pipeline_index_days)
         if not chunk:
             async with async_engine.begin() as conn:
                 await conn.execute(_FINISH, {"did": did})
@@ -192,6 +196,7 @@ _SKIP = text("""
         SELECT max(telegram_msg_id) FROM (
             SELECT telegram_msg_id FROM messages
             WHERE domain_id = :did AND telegram_msg_id > :cursor
+              AND msg_date >= now() - make_interval(days => :days)
             ORDER BY telegram_msg_id ASC LIMIT :n
         ) c
     )
@@ -210,7 +215,8 @@ async def _count_failure(failures: dict, did) -> None:
     failures[key] = failures.get(key, 0) + 1
     if failures[key] >= MAX_CHUNK_FAILURES:
         async with async_engine.begin() as conn:
-            await conn.execute(_SKIP, {"did": did, "cursor": cursor, "n": CHUNK})
+            await conn.execute(_SKIP, {"did": did, "cursor": cursor, "n": CHUNK,
+                                       "days": settings.pipeline_index_days})
         log.error("pipeline_backfill_chunk_skipped", domain_id=str(did), cursor=cursor)
         failures.pop(key, None)
 MAX_CHUNK_FAILURES = 3

@@ -42,9 +42,11 @@ class RunDomainTests(unittest.IsolatedAsyncioTestCase):
         engine = _Engine()
         pages = [_msgs(range(101, 103)), _msgs(range(103, 105)), []]
         seen_cursors = []
+        seen_days = []
 
         async def fake_rows(stmt, **p):
             seen_cursors.append(p.get("cursor"))
+            seen_days.append(p.get("days"))
             return pages.pop(0)
 
         stats = SimpleNamespace(entities_extracted=3, relations_extracted=1, errors=[])
@@ -59,6 +61,7 @@ class RunDomainTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(done)
         self.assertEqual(seen_cursors, [100, 102, 104])  # resumed at 100, advanced per chunk
+        self.assertEqual(seen_days, [pb.settings.pipeline_index_days] * 3)  # only the index window
         self.assertEqual(run.await_count, 2)
         advances = [p for s, p in engine.log if s.startswith("UPDATE domains") and p and "cursor" in p]
         self.assertEqual([a["cursor"] for a in advances], [102, 104])
