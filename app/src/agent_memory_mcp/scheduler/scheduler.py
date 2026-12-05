@@ -138,6 +138,7 @@ class SyncScheduler:
         # sync — drained once per loop so a folder of N chats classifies once.
         self._classify_pending: set = set()
         self._media_stt_task: asyncio.Task | None = None  # issue #30
+        self._media_backfill_task: asyncio.Task | None = None
 
     def _spawn_incremental(self, domain: dict) -> asyncio.Task:
         """Start and retain one incremental sync until it finishes."""
@@ -338,6 +339,94 @@ class SyncScheduler:
                 return uc.client
         return None
 
+    async def _media_backfill_loop(self) -> None:
+        """Fill `media` on messages stored before it existed (issue #30).
+
+        One source at a time, through the same fetch semaphore and timeout
+        as the sync, inside this process: a second process on the same
+        Telegram sessions risks AUTH_KEY_DUPLICATED and a logged-out user.
+        Only messages the sync already stored are touched (id <= last
+        synced), so nothing skips the pipeline. Re-checks hourly for new
+        sources.
+        """
+        from sqlalchemy import text as sa_text
+
+        pick = sa_text("""
+            SELECT * FROM domains
+            WHERE is_active AND media_backfilled_at IS NULL
+              AND last_synced_message_id IS NOT NULL AND last_synced_message_id > 0
+              AND COALESCE(media_ingest, peer_type IN ('user', 'chat'))
+            ORDER BY last_synced_at DESC NULLS LAST
+            LIMIT 1
+        """)
+        mark = sa_text("UPDATE domains SET media_backfilled_at = now() WHERE id = :id")
+        await asyncio.sleep(60)
+        while self._running:
+            async with async_engine.begin() as conn:
+                row = (await conn.execute(pick)).mappings().first()
+            if row is None:
+                await asyncio.sleep(3600)
+                continue
+            domain = dict(row)
+            filled = 0
+            try:
+                collector = await asyncio.wait_for(
+                    self._get_collector_for_domain(domain),
+                    timeout=settings.scheduler_collector_timeout,
+                )
+                if collector is not None:
+                    if not hasattr(collector, "fetch_messages"):
+                        from agent_memory_mcp.collector.client import TelegramCollector as _TC
+                        wrap = _TC.__new__(_TC)
+                        wrap._client = collector
+                        wrap._folder_cache = None
+                        wrap._folder_cache_ts = 0
+                        collector = wrap
+                    since = datetime.now(timezone.utc) - timedelta(days=settings.media_stt_lookback_days)
+                    async with self._fetch_semaphore:
+                        msgs = await self._fetch_bounded(
+                            collector,
+                            channel_id=domain["channel_id"],
+                            since_date=since,
+                            channel_username=domain.get("channel_username"),
+                            peer_type=domain.get("peer_type") or "channel",
+                        )
+                    last = domain["last_synced_message_id"]
+                    rows = [
+                        {
+                            "domain_id": domain["id"],
+                            "telegram_msg_id": m.message_id,
+                            "reply_to_msg_id": m.reply_to_msg_id,
+                            "topic_id": m.topic_id,
+                            "sender_id": m.sender_id,
+                            "sender_name": m.sender_name,
+                            "sender_username": m.sender_username,
+                            "content": m.text,
+                            "content_type": m.content_type,
+                            "hashtags": _HASHTAG_RE.findall(m.text or "") or None,
+                            "msg_date": m.date,
+                            "fwd_from_id": m.fwd_from_id,
+                            "fwd_from_name": m.fwd_from_name,
+                            "fwd_from_username": m.fwd_from_username,
+                            "fwd_date": m.fwd_date,
+                            "media": m.media,
+                        }
+                        for m in msgs
+                        if m.media and m.message_id <= last
+                    ]
+                    if rows:
+                        await queries.bulk_insert_messages(async_engine, rows)
+                    filled = len(rows)
+                else:
+                    log.warning("media_backfill_no_collector", domain_id=str(domain["id"]))
+            except Exception as e:
+                # Mark anyway: one broken source must not stall the rest.
+                log.warning("media_backfill_failed", domain_id=str(domain["id"]), error=str(e))
+            async with async_engine.begin() as conn:
+                await conn.execute(mark, {"id": domain["id"]})
+            log.info("media_backfill_done", domain_id=str(domain["id"]), media_rows=filled)
+            await asyncio.sleep(5)
+
     async def start(self) -> None:
         self._running = True
         log.info("scheduler_started", interval=settings.scheduler_check_interval)
@@ -362,6 +451,9 @@ class SyncScheduler:
             self._media_stt_task = asyncio.create_task(
                 media_stt.loop(_stt_client, lambda: self._running),
                 name="media_stt",
+            )
+            self._media_backfill_task = asyncio.create_task(
+                self._media_backfill_loop(), name="media_backfill",
             )
 
         log.info("scheduler_entering_loop")
