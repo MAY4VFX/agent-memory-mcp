@@ -94,5 +94,29 @@ class DownloadGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data, b"abc")
 
 
+class VisperErrorTests(unittest.IsolatedAsyncioTestCase):
+    """A 500 for one undecodable file must not stall the whole queue."""
+
+    def _patch_client(self, status: int):
+        import httpx
+
+        real = httpx.AsyncClient
+        transport = httpx.MockTransport(lambda req: httpx.Response(status, json={"error": "x"}))
+        return patch.object(media_stt.httpx, "AsyncClient",
+                            lambda **kw: real(transport=transport))
+
+    async def test_500_with_healthy_visper_is_a_file_error(self) -> None:
+        with self._patch_client(500), patch.object(media_stt, "visper_healthy", return_value=True), \
+             patch.object(media_stt.settings, "visper_endpoint", "http://v"):
+            with self.assertRaises(ValueError):
+                await media_stt.transcribe(b"x", "video.mp4", "video/mp4")
+
+    async def test_500_with_visper_down_waits(self) -> None:
+        with self._patch_client(500), patch.object(media_stt, "visper_healthy", return_value=False), \
+             patch.object(media_stt.settings, "visper_endpoint", "http://v"):
+            with self.assertRaises(media_stt.VisperUnavailable):
+                await media_stt.transcribe(b"x", "video.mp4", "video/mp4")
+
+
 if __name__ == "__main__":
     unittest.main()

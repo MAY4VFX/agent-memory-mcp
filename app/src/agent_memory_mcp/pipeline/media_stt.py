@@ -124,11 +124,28 @@ async def transcribe(data: bytes, filename: str, mime: str | None) -> dict:
             )
     except httpx.HTTPError as e:
         raise VisperUnavailable(str(e)) from e
-    if r.status_code >= 500 or r.status_code == 429:
+    if r.status_code == 429:
+        raise VisperUnavailable(f"HTTP {r.status_code}: {r.text[:200]}")
+    if r.status_code >= 500:
+        # Visper answers 500 both when it is down and when this one file can't
+        # be decoded (e.g. a screen recording with no audio track). Treating
+        # the latter as "down" retried the same file forever and stalled the
+        # whole queue — ask /health which one it is.
+        if await visper_healthy():
+            raise ValueError(f"Visper could not process this file (HTTP {r.status_code}; no audio track?)")
         raise VisperUnavailable(f"HTTP {r.status_code}: {r.text[:200]}")
     if r.status_code != 200:
         raise ValueError(f"Visper HTTP {r.status_code}: {r.text[:200]}")
     return r.json()
+
+
+async def visper_healthy() -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as http:
+            r = await http.get(settings.visper_endpoint.rstrip("/") + "/health")
+        return r.status_code == 200 and r.json().get("status") == "ok"
+    except Exception:
+        return False
 
 
 class MediaChanged(Exception):
