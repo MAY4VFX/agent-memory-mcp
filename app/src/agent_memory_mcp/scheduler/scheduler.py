@@ -621,6 +621,7 @@ class SyncScheduler:
                         "fwd_from_name": m.fwd_from_name,
                         "fwd_from_username": m.fwd_from_username,
                         "fwd_date": m.fwd_date,
+                        "media": m.media,
                     })
                 await queries.bulk_insert_messages(async_engine, msg_rows)
 

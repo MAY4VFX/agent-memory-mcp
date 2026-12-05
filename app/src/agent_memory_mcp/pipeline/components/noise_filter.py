@@ -7,7 +7,8 @@ from haystack import component
 from agent_memory_mcp.models.messages import ProcessedMessage
 
 # content_type values that are always noise
-_NOISE_TYPES = frozenset({"sticker", "geo", "video_note", "dice", "contact", "venue"})
+# video_note (round video) is not here: it carries speech, issue #30.
+_NOISE_TYPES = frozenset({"sticker", "geo", "dice", "contact", "venue"})
 
 # Service-message markers (content_type set by collector)
 _SERVICE_TYPES = frozenset({

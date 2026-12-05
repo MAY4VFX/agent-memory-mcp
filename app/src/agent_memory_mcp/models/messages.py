@@ -31,6 +31,8 @@ class TelegramMessage(BaseModel):
     fwd_from_name: str | None = None
     fwd_from_username: str | None = None
     fwd_date: datetime | None = None
+    # Attachment metadata (kind, file_id, mime_type, size, duration, …)
+    media: dict | None = None
 
 
 class ProcessedMessage(BaseModel):
@@ -55,6 +57,7 @@ class ProcessedMessage(BaseModel):
     fwd_from_name: str | None = None
     fwd_from_username: str | None = None
     fwd_date: datetime | None = None
+    media: dict | None = None
 
     @property
     def attribution(self) -> str | None:
@@ -117,6 +120,7 @@ def telegram_to_processed(
         fwd_from_name=msg.fwd_from_name,
         fwd_from_username=msg.fwd_from_username,
         fwd_date=msg.fwd_date,
+        media=msg.media,
     )
 
 
@@ -141,6 +145,7 @@ def pg_row_to_processed(row: dict, channel_id: int) -> "ProcessedMessage":
         fwd_from_name=row.get("fwd_from_name"),
         fwd_from_username=row.get("fwd_from_username"),
         fwd_date=row.get("fwd_date"),
+        media=row.get("media"),
     )
 
 

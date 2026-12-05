@@ -16,7 +16,7 @@ from telethon.errors import (
     TakeoutInvalidError,
 )
 from telethon.sessions import StringSession
-from telethon.tl.types import Channel, Message, PeerChannel, User
+from telethon.tl.types import Channel, Message, MessageMediaWebPage, PeerChannel, User
 
 from agent_memory_mcp.config import settings
 from agent_memory_mcp.models.messages import TelegramMessage
@@ -230,23 +230,61 @@ def _forum_topics_request():
 
 
 def _content_type(msg: Message) -> str:
-    if msg.photo:
-        return "photo"
-    if msg.video:
-        return "video"
-    if msg.document:
-        return "document"
-    if msg.sticker:
-        return "sticker"
+    """Most specific kind first: voice notes, round videos, stickers, GIFs and
+    audio are all documents in Telethon, so `document` must come last — it
+    used to come first and swallowed them (issue #30). A link preview is text:
+    `msg.photo` also returns the preview's picture."""
+    if isinstance(msg.media, MessageMediaWebPage):
+        return "text"
     if msg.voice:
         return "voice"
     if msg.video_note:
         return "video_note"
+    if msg.sticker:
+        return "sticker"
+    if msg.gif:
+        return "gif"
+    if msg.audio:
+        return "audio"
+    if msg.video:
+        return "video"
+    if msg.photo:
+        return "photo"
+    if msg.document:
+        return "document"
     if msg.poll:
         return "poll"
     if msg.geo:
         return "geo"
     return "text"
+
+
+_MEDIA_KINDS = frozenset({
+    "voice", "video_note", "sticker", "gif", "audio", "video", "photo", "document",
+})
+
+
+def extract_media_info(msg: Message, content_type: str) -> dict | None:
+    """Attachment metadata kept for every media message, caption or not.
+
+    `file_id` is the Telegram document/photo id: forwarded copies of one file
+    share it, so it is the dedupe key for transcription later (issue #30).
+    """
+    if content_type not in _MEDIA_KINDS:
+        return None
+    obj = msg.document or msg.photo
+    f = msg.file
+    info = {
+        "kind": content_type,
+        "file_id": getattr(obj, "id", None),
+        "mime_type": getattr(f, "mime_type", None),
+        "size": getattr(f, "size", None),
+        "duration": getattr(f, "duration", None),
+        "file_name": getattr(f, "name", None),
+        "width": getattr(f, "width", None),
+        "height": getattr(f, "height", None),
+    }
+    return {k: v for k, v in info.items() if v is not None}
 
 
 class TelegramCollector:
@@ -670,6 +708,7 @@ class TelegramCollector:
                                 topic_id = msg.reply_to.reply_to_msg_id
 
                         fwd_info = extract_fwd_info(msg)
+                        ctype = _content_type(msg)
 
                         chunk.append(
                             TelegramMessage(
@@ -684,8 +723,9 @@ class TelegramCollector:
                                     else None
                                 ),
                                 topic_id=topic_id,
-                                content_type=_content_type(msg),
+                                content_type=ctype,
                                 raw_json=msg.to_dict() if msg.text else None,
+                                media=extract_media_info(msg, ctype),
                                 **sender_info,
                                 **fwd_info,
                             )

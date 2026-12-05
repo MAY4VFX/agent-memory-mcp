@@ -150,6 +150,8 @@ messages = Table(
     Column("content", Text),
     Column("content_type", String(32), server_default="text"),
     Column("raw_json", JSONB),
+    # Attachment metadata (kind, file id, mime, size, duration…), issue #30.
+    Column("media", JSONB),
     # Forward attribution — original author/channel, not the forwarder.
     Column("fwd_from_id", BigInteger),
     Column("fwd_from_name", String(255)),

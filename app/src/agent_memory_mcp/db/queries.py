@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import and_, delete, func, insert, or_, select, update
+from sqlalchemy import and_, case, delete, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -187,10 +187,23 @@ async def bulk_insert_messages(
     if not msgs:
         return
     stmt = pg_insert(messages)
+    # Re-sync only fills gaps: topic_id, and media metadata (with the corrected
+    # content_type) for rows stored before messages.media existed (issue #30).
+    fill_media = messages.c.media.is_(None) & stmt.excluded.media.isnot(None)
     stmt = stmt.on_conflict_do_update(
         constraint="messages_domain_id_telegram_msg_id_key",
-        set_={"topic_id": stmt.excluded.topic_id},
-        where=(messages.c.topic_id.is_(None) & stmt.excluded.topic_id.isnot(None)),
+        set_={
+            "topic_id": func.coalesce(messages.c.topic_id, stmt.excluded.topic_id),
+            "media": func.coalesce(messages.c.media, stmt.excluded.media),
+            "content_type": case(
+                (fill_media, stmt.excluded.content_type),
+                else_=messages.c.content_type,
+            ),
+        },
+        where=(
+            (messages.c.topic_id.is_(None) & stmt.excluded.topic_id.isnot(None))
+            | fill_media
+        ),
     )
     async with engine.begin() as conn:
         await conn.execute(stmt, msgs)
