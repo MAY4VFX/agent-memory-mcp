@@ -18,8 +18,13 @@ WORKDIR /app
 ENV APT_PROXY=http://192.168.2.140:8118
 RUN printf 'Acquire::http::Proxy "%s";\n' "$APT_PROXY" > /etc/apt/apt.conf.d/01proxy && \
     apt-get update && apt-get install -y --no-install-recommends \
-    gcc libpq-dev ffmpeg && \
+    gcc libpq-dev && \
     rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/01proxy
+
+# ffmpeg for media speech-to-text (audio track out of call recordings / video).
+# A static binary from an image, not apt: ffmpeg is ~200 Debian packages and
+# apt through the build host's proxy took 54 min and got the build killed.
+COPY --from=mwader/static-ffmpeg:7.1 /ffmpeg /usr/local/bin/ffmpeg
 
 # Install Python deps first (cached — only rebuilds when requirements.txt changes)
 COPY requirements.txt .
