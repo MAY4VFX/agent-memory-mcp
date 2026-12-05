@@ -1317,12 +1317,14 @@ async def _resolve_scope(owner_id: int, scope: str | None) -> list[UUID]:
         if scope.lstrip("@").lower() == username.lower():
             return [d["id"]]
 
-    # UUID → single domain
+    # UUID → single domain, only one of the caller's own (a bare UUID used
+    # to resolve any user's source — cross-tenant read via every scoped tool).
     try:
         uid = UUID(scope)
-        return [uid]
     except ValueError:
-        pass
+        uid = None
+    if uid is not None and uid in {d["id"] for d in domains}:
+        return [uid]
 
     # Nothing matched — raise with available options
     available_channels = [f"@{d['channel_username']}" for d in domains if d.get("channel_username")]

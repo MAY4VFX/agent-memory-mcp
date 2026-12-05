@@ -861,7 +861,7 @@ async def list_unprocessed_media(
         return _scope_not_found_response(e)
     wanted = [k for k in (kinds or list(M.VISUAL_KINDS)) if k in M.ALL_KINDS]
     items = await M.list_unprocessed(
-        domain_ids, wanted, service._parse_since(since), max(1, min(int(limit or 50), 200)),
+        owner_id, domain_ids, wanted, service._parse_since(since), max(1, min(int(limit or 50), 200)),
     )
     return _ok({"items": items, "count": len(items)})
 

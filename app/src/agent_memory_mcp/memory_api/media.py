@@ -201,6 +201,7 @@ _UNPROCESSED_SQL = """
            m.telegram_msg_id, d.channel_username, d.channel_id, d.display_name
     FROM messages m JOIN domains d ON d.id = m.domain_id
     WHERE m.domain_id = ANY(:dids)
+      AND d.owner_id = :owner
       AND m.media IS NOT NULL
       AND m.content_type = ANY(:kinds)
       AND (m.media->>'agent_analysis') IS NULL
@@ -210,10 +211,10 @@ _UNPROCESSED_SQL = """
 """
 
 
-async def list_unprocessed(domain_ids: list, kinds: list[str], since, limit: int) -> list[dict]:
+async def list_unprocessed(owner_id: int, domain_ids: list, kinds: list[str], since, limit: int) -> list[dict]:
     async with async_engine.begin() as conn:
         rows = (await conn.execute(text(_UNPROCESSED_SQL), {
-            "dids": list(domain_ids), "kinds": kinds, "since": since, "n": limit,
+            "dids": list(domain_ids), "owner": owner_id, "kinds": kinds, "since": since, "n": limit,
         })).mappings().all()
     out = []
     for r in rows:
