@@ -130,6 +130,33 @@ async def _live_message(row: dict):
     return client, msg
 
 
+_FILL_SQL = text("""
+    UPDATE messages SET media = CAST(:media AS jsonb), content_type = :ctype
+    WHERE id = :id AND media IS NULL
+""")
+
+
+async def fill_media_on_demand(row: dict) -> dict | None:
+    """Metadata for a message stored before `media` existed (or in a channel
+    the 30-day re-read skipped): look at the live message once and save it.
+
+    Returns the media dict (and updates `row`) or None if there's no file.
+    """
+    from agent_memory_mcp.collector.client import _content_type, extract_media_info
+
+    _client, msg = await _live_message(row)
+    if msg is None:
+        return None
+    ctype = _content_type(msg)
+    info = extract_media_info(msg, ctype)
+    if not info:
+        return None
+    async with async_engine.begin() as conn:
+        await conn.execute(_FILL_SQL, {"media": json.dumps(info), "ctype": ctype, "id": row["id"]})
+    row["media"], row["content_type"] = info, ctype
+    return info
+
+
 async def inline_image(row: dict) -> tuple[bytes, str] | None:
     """Photo (or small image document) bytes + format, for returning as an image."""
     m = row.get("media") or {}

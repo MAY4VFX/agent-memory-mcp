@@ -888,7 +888,13 @@ async def get_media(message_id: str, ctx: Context = None):
     if row is None:
         return _ok({"error": "not_found", "message": "No such message in your sources."})
     if not row.get("media"):
-        return _ok({"error": "no_media", "message": "This message has no attachment (or it was stored before media metadata existed)."})
+        # Stored before media metadata existed: ask Telegram once and keep it.
+        try:
+            await M.fill_media_on_demand(row)
+        except Exception as e:
+            log.warning("get_media_fill_failed", message_id=message_id, error=str(e))
+    if not row.get("media"):
+        return _ok({"error": "no_media", "message": "This message has no attachment."})
     await _charge(ctx, 1, "get_media")
     info = {
         "id": message_id,

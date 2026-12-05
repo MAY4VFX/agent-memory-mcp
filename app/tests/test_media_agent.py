@@ -90,5 +90,45 @@ class ImageResultTests(unittest.TestCase):
         self.assertIn("image", types)
 
 
+class FillOnDemandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_old_message_gets_metadata_from_telegram(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from telethon.tl import types as T
+        from telethon.tl.custom.message import Message
+
+        doc = T.Document(id=9, access_hash=1, file_reference=b"", date=None, mime_type="application/pdf",
+                         size=2048, dc_id=2, attributes=[T.DocumentAttributeFilename("brief.pdf")])
+        msg = Message(id=5, peer_id=T.PeerUser(1), message="", media=T.MessageMediaDocument(document=doc))
+        executed = []
+
+        class _Conn:
+            async def execute(self, stmt, params):
+                executed.append(params)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return _Conn()
+
+            async def __aexit__(self, *a):
+                return False
+
+        engine = type("E", (), {"begin": lambda self: _Ctx()})()
+        row = {"id": "m1", "media": None, "content_type": "document"}
+        with patch.object(M, "_live_message", AsyncMock(return_value=(object(), msg))), \
+             patch.object(M, "async_engine", engine):
+            info = await M.fill_media_on_demand(row)
+        self.assertEqual(info["kind"], "document")
+        self.assertEqual(info["file_name"], "brief.pdf")
+        self.assertEqual(row["media"]["file_id"], 9)
+        self.assertEqual(executed[0]["ctype"], "document")
+
+    async def test_no_file_returns_none(self) -> None:
+        from unittest.mock import AsyncMock
+
+        with patch.object(M, "_live_message", AsyncMock(return_value=(object(), None))):
+            self.assertIsNone(await M.fill_media_on_demand({"id": "m1", "media": None}))
+
+
 if __name__ == "__main__":
     unittest.main()
