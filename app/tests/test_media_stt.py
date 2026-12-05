@@ -179,6 +179,12 @@ class ExtractAudioTests(unittest.IsolatedAsyncioTestCase):
                         "-c:v", "libx264", "-c:a", "aac", talk], check=True)
         ogg = await media_stt.extract_audio(talk)
         self.assertTrue(ogg.startswith(b"OggS"))
+        # a chat "video" that is really a concat list must not be followed
+        evil = os.path.join(d, "evil.mp4")
+        with open(evil, "w") as fh:
+            fh.write("ffconcat version 1.0\nfile '/etc/hosts'\n")
+        with self.assertRaises(ValueError):
+            await media_stt.extract_audio(evil)
         shutil.rmtree(d)
 
 

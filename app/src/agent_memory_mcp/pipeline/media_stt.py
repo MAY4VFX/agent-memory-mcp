@@ -248,20 +248,37 @@ class NoAudioTrack(Exception):
     """The file has no audio stream (e.g. a silent screen recording)."""
 
 
-async def extract_audio(src: str) -> bytes:
+# Real media containers only. The file comes from a chat: a "video" that is
+# really a concat list or a playlist would make ffmpeg read local files or
+# fetch URLs. Only the local-file protocol is allowed either way.
+_FFMPEG_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,mp3,wav,flac,aac"
+VOICE_PASSTHROUGH_MAX = 25 * 1024 * 1024
+
+
+async def extract_audio(src: str, duration=None) -> bytes:
     """Mono 16 kHz Opus of the first audio stream — what Whisper needs.
 
     ~10 MB per hour of speech, so any call recording fits Visper's upload
-    limit. Raises NoAudioTrack when there is no audio stream.
+    limit. Raises NoAudioTrack when there is no audio stream. Killed after a
+    wall-clock limit (decoding runs far faster than realtime).
     """
     dst = src + ".ogg"
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-protocol_whitelist", "file", "-format_whitelist", _FFMPEG_FORMATS,
         "-i", src, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
         "-c:a", "libopus", "-b:a", "24k", dst,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
     )
-    _, err = await proc.communicate()
+    limit = max(300, float(duration or 0) * 0.5)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=limit)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        if os.path.exists(dst):
+            os.remove(dst)
+        raise ValueError(f"ffmpeg took longer than {int(limit)} s")
     try:
         if proc.returncode != 0:
             msg = err.decode(errors="replace")
@@ -356,11 +373,12 @@ async def run_once(get_client: Callable[[dict], Awaitable[object | None]]) -> in
                         await _save(row, media, row.get("content") or "")
                         finished += 1
                         continue
-                    if media.get("kind") == "voice":
-                        with open(path, "rb") as fh:  # already Opus: send as is
+                    if media.get("kind") == "voice" and os.path.getsize(path) <= VOICE_PASSTHROUGH_MAX:
+                        with open(path, "rb") as fh:  # small Opus voice note: send as is
                             data, name, mime = fh.read(), upload_name(media), media.get("mime_type")
                     else:
-                        data, name, mime = await extract_audio(path), "audio.ogg", "audio/ogg"
+                        data = await extract_audio(path, media.get("duration"))
+                        name, mime = "audio.ogg", "audio/ogg"
                 finally:
                     os.remove(path)
                 result = await transcribe(data, name, mime, media.get("duration"))
