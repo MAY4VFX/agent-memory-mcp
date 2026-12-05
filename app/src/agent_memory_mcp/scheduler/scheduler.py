@@ -139,6 +139,7 @@ class SyncScheduler:
         self._classify_pending: set = set()
         self._media_stt_task: asyncio.Task | None = None  # issue #30
         self._media_backfill_task: asyncio.Task | None = None
+        self._pipeline_backfill_task: asyncio.Task | None = None
 
     def _spawn_incremental(self, domain: dict) -> asyncio.Task:
         """Start and retain one incremental sync until it finishes."""
@@ -456,6 +457,11 @@ class SyncScheduler:
                 self._media_backfill_loop(), name="media_backfill",
             )
 
+        from agent_memory_mcp.scheduler import pipeline_backfill as _pb
+        self._pipeline_backfill_task = asyncio.create_task(
+            _pb.loop(lambda: self._running), name="pipeline_backfill",
+        )
+
         log.info("scheduler_entering_loop")
         while self._running:
             try:
@@ -508,93 +514,13 @@ class SyncScheduler:
         if recovered:
             log.info("recovered_stuck_jobs", count=recovered)
 
-        # 2. Find domains that have messages but no schema (pipeline never ran)
-        domains = await queries.get_domains_needing_pipeline(async_engine)
+        # 2. Sources whose pipeline never finished → resumable chunked backfill.
+        # No next_sync push: their incremental sync keeps fetching meanwhile.
+        from agent_memory_mcp.scheduler import pipeline_backfill
 
-        # Push next_sync_at for all recovery domains BEFORE starting tasks
-        # to prevent the scheduler loop from triggering incremental sync
-        for domain in domains:
-            await queries.update_domain(
-                async_engine, domain["id"],
-                next_sync_at=datetime.now(timezone.utc) + timedelta(hours=1),
-            )
-
-        for domain in domains:
-            log.info("recovery_pipeline_needed", domain_id=str(domain["id"]))
-            asyncio.create_task(
-                self._run_pipeline_recovery(domain),
-                name=f"recovery_{domain['id']}",
-            )
-
-    async def _run_pipeline_recovery(self, domain: dict) -> None:
-        """Re-run initial pipeline for a domain from PG messages."""
-        from agent_memory_mcp.pipeline.pipelines import run_initial_ingestion
-
-        domain_id = domain["id"]
-        job = await queries.create_sync_job(async_engine, domain_id, "recovery")
-        try:
-            await queries.update_sync_job(
-                async_engine, job["id"], status="running", started_at=datetime.now(timezone.utc)
-            )
-
-            msg_rows = await queries.get_domain_messages(async_engine, domain_id)
-            if not msg_rows:
-                await queries.update_sync_job(
-                    async_engine, job["id"], status="completed",
-                    messages_processed=0, completed_at=datetime.now(timezone.utc),
-                )
-                return
-
-            processed = [pg_row_to_processed(r, domain["channel_id"]) for r in msg_rows]
-            stats, schema_result = await run_initial_ingestion(processed, str(domain_id))
-
-            # Save schema
-            if schema_result and schema_result.schema:
-                schema = schema_result.schema
-                await queries.save_channel_schema(
-                    async_engine,
-                    domain_id,
-                    schema_json=schema.model_dump(),
-                    detected_domain=schema_result.detected_domain,
-                    entity_types=[et.model_dump() for et in schema.entity_types],
-                    relation_types=[rt.model_dump() for rt in schema.relation_types],
-                )
-
-            await queries.update_sync_job(
-                async_engine, job["id"],
-                status="completed",
-                messages_fetched=len(msg_rows),
-                messages_filtered=stats.noise_messages,
-                messages_processed=stats.clean_messages,
-                entities_extracted=stats.entities_extracted,
-                completed_at=datetime.now(timezone.utc),
-            )
-
-            # Restore normal sync schedule
-            next_sync = datetime.now(timezone.utc) + timedelta(
-                minutes=domain.get("sync_frequency_minutes", 60)
-            )
-            domain_update = dict(
-                entity_count=stats.entities_extracted,
-                relation_count=stats.relations_extracted,
-                next_sync_at=next_sync,
-            )
-            if stats.domain_type:
-                domain_update["domain_type"] = stats.domain_type
-            await queries.update_domain(async_engine, domain_id, **domain_update)
-
-            log.info(
-                "pipeline_recovery_done",
-                domain_id=str(domain_id),
-                entities=stats.entities_extracted,
-                vectors=stats.vectors_stored,
-                duration=stats.duration_sec,
-            )
-        except Exception as exc:
-            log.exception("pipeline_recovery_error", domain_id=str(domain_id))
-            await queries.update_sync_job(
-                async_engine, job["id"], status="failed", error_message=str(exc)[:500]
-            )
+        queued = await pipeline_backfill.queue_needing()
+        if queued:
+            log.info("pipeline_backfill_queued_on_startup", count=queued)
 
     async def _run_incremental(self, domain: dict) -> None:
         """Run a sync and always release its in-flight domain slot."""
@@ -702,6 +628,8 @@ class SyncScheduler:
             pipeline_entities = 0
             pipeline_relations = 0
             pipeline_vectors = 0
+            # Source indexed by the chunked backfill (scheduler/pipeline_backfill.py)
+            in_backfill = domain.get("pipeline_cursor") is not None
 
             if msgs:
                 # Store messages in PG (with hashtags)
@@ -742,8 +670,16 @@ class SyncScheduler:
                 # Run pipeline on new messages
                 processed = [telegram_to_processed(m, domain_id) for m in msgs]
 
+                from agent_memory_mcp.scheduler import pipeline_backfill
                 schema_row = await queries.get_active_schema(async_engine, domain_id)
-                if schema_row:
+                if not in_backfill and not schema_row and len(msgs) > pipeline_backfill.BIG_FIRST_SYNC:
+                    # Big first sync: index it in resumable chunks, not one pass.
+                    await pipeline_backfill.start(domain_id)
+                    in_backfill = True
+                if in_backfill:
+                    # The backfill loop indexes these as its cursor reaches them.
+                    stats = None
+                elif schema_row:
                     schema = DomainSchema(**schema_row["schema_json"])
                     stats = await run_incremental_ingestion(
                         processed, str(domain_id), schema
@@ -764,9 +700,10 @@ class SyncScheduler:
                             relation_types=[rt.model_dump() for rt in s.relation_types],
                         )
 
-                pipeline_entities = stats.entities_extracted
-                pipeline_relations = stats.relations_extracted
-                pipeline_vectors = stats.vectors_stored
+                if stats is not None:
+                    pipeline_entities = stats.entities_extracted
+                    pipeline_relations = stats.relations_extracted
+                    pipeline_vectors = stats.vectors_stored
 
                 # Update tag summaries (non-blocking)
                 try:
@@ -799,6 +736,11 @@ class SyncScheduler:
                 entity_count=new_entities,
                 relation_count=new_relations,
             )
+            if in_backfill:
+                # Backfill owns entity/relation counters (it adds per chunk);
+                # writing our stale snapshot back would erase its progress.
+                domain_update.pop("entity_count")
+                domain_update.pop("relation_count")
             if _should_mark_synced(
                 has_messages=bool(msgs),
                 last_msg_id=last_msg_id,

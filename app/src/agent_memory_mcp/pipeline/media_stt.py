@@ -55,9 +55,24 @@ _PENDING_SQL = text("""
       AND m.msg_date > now() - make_interval(days => :days)
       AND d.is_active
       AND COALESCE(d.media_ingest, d.peer_type IN ('user', 'chat'))
+      AND NOT (d.owner_id = ANY(:skip_owners))
     ORDER BY m.msg_date DESC
     LIMIT :n
 """)
+
+# Owners whose Telegram session is down: left out of batches for a while and
+# retried later, instead of marking their audio failed forever.
+_NO_SESSION_PAUSE = 600
+_no_session_until: dict[int, float] = {}
+
+
+def _skip_owners() -> list[int]:
+    import time
+    now = time.monotonic()
+    for owner, until in list(_no_session_until.items()):
+        if until <= now:
+            del _no_session_until[owner]
+    return list(_no_session_until)
 
 _CACHED_SQL = text("""
     SELECT media FROM messages
@@ -223,7 +238,8 @@ async def run_once(get_client: Callable[[dict], Awaitable[object | None]]) -> in
     async with async_engine.begin() as conn:
         rows = [dict(r) for r in (await conn.execute(
             _PENDING_SQL,
-            {"days": settings.media_stt_lookback_days, "n": settings.media_stt_batch},
+            {"days": settings.media_stt_lookback_days, "n": settings.media_stt_batch,
+             "skip_owners": _skip_owners()},
         )).mappings().all()]
     if not rows:
         return 0
@@ -254,12 +270,11 @@ async def run_once(get_client: Callable[[dict], Awaitable[object | None]]) -> in
             else:
                 client = await get_client(row)
                 if client is None:
-                    # Owner's Telegram is not connected. Marked, not retried
-                    # forever: otherwise these rows would fill every batch.
+                    # Owner's Telegram is not connected: pause this owner and
+                    # retry later (reconnecting must not leave audio failed).
+                    import time
                     log.warning("media_stt_no_client", owner_id=row["owner_id"])
-                    media.update(stt="error", stt_reason="no telegram session", stt_at=now)
-                    await _save(row, media, row.get("content") or "")
-                    finished += 1
+                    _no_session_until[row["owner_id"]] = time.monotonic() + _NO_SESSION_PAUSE
                     continue
                 data = await _download(client, row)
                 if data is None:

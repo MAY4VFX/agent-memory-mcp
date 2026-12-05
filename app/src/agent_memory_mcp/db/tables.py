@@ -85,6 +85,9 @@ domains = Table(
     Column("media_ingest", Boolean, nullable=True),
     # One-time re-read that filled `media` on older messages (issue #30).
     Column("media_backfilled_at", DateTime(timezone=True)),
+    # Resumable chunked pipeline backfill (migration 028).
+    Column("pipeline_cursor", BigInteger),
+    Column("pipeline_done_at", DateTime(timezone=True)),
     # Состав чата (issue #28): когда последний раз пытались стянуть участников
     # и с каким результатом. КРИТИЧНО различать "участников нет" (status=ok,
     # 0 строк в chat_participants) и "не смогли" (status=forbidden/error) —

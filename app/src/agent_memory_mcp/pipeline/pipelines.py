@@ -79,6 +79,75 @@ def _build_milvus_documents(
     return docs
 
 
+async def discover_schema(
+    enriched: list[ProcessedMessage],
+    domain_id: str,
+    stats: IngestionStats | None = None,
+) -> SchemaDiscoveryResult:
+    """Schema discovery + project label for a domain, from enriched messages.
+
+    Split out of run_initial_ingestion so the chunked pipeline backfill can
+    discover a schema from a recent sample and then process history in
+    resumable chunks with run_incremental_ingestion.
+    """
+    if stats is None:
+        stats = IngestionStats(total_messages=len(enriched))
+    from uuid import UUID as _UUID
+    from agent_memory_mcp.db import queries as _dbq
+    from agent_memory_mcp.db import queries_labels as _dbql
+    from agent_memory_mcp.db.engine import async_engine as _eng
+
+    _domain = None
+    try:
+        _domain = await _dbq.get_domain(_eng, _UUID(domain_id))
+    except Exception:
+        pass
+    _title = (_domain or {}).get("display_name") or (_domain or {}).get("channel_name") or ""
+
+    try:
+        discovery = SchemaDiscovery()
+        sd_out = await asyncio.to_thread(
+            discovery.run, messages=enriched, domain_id=domain_id, chat_title=_title
+        )
+        schema_result = sd_out["result"]
+        stats.schema_discovered = True
+        stats.domain_type = schema_result.detected_domain
+        log.info("schema_discovery_done", domain_type=schema_result.detected_domain)
+    except Exception as exc:
+        log.error("schema_discovery_failed", error=str(exc))
+        stats.errors.append(f"Schema discovery failed: {exc}")
+        # Use empty schema as fallback
+        schema_result = SchemaDiscoveryResult(
+            schema=DomainSchema(domain_type="other"),
+            detected_domain="other",
+            sample_size=0,
+        )
+
+    # Persist the detected work project as a label on this chat (automatic
+    # classification at ingest — no separate pass). Best-effort.
+    if _domain and getattr(schema_result, "project", ""):
+        try:
+            label_id = await _dbql.upsert_label(
+                _eng, _domain["owner_id"], "project", schema_result.project
+            )
+            await _dbql.set_domain_project_label(
+                _eng, _UUID(domain_id), label_id, confidence=0.8, source="content"
+            )
+            log.info("project_label_set", domain_id=domain_id, project=schema_result.project)
+        except Exception:
+            log.warning("project_label_failed", domain_id=domain_id, exc_info=True)
+
+    return schema_result
+
+
+async def prepare_for_schema(messages: list[ProcessedMessage]) -> list[ProcessedMessage]:
+    """Noise filter + metadata enrichment — the input discover_schema expects."""
+    clean = NoiseFilter().run(messages=messages)["clean"]
+    if not clean:
+        return []
+    return MetadataEnricher().run(messages=clean)["messages"]
+
+
 async def run_initial_ingestion(
     messages: list[ProcessedMessage],
     domain_id: str,
@@ -133,50 +202,7 @@ async def run_initial_ingestion(
         return stats, None
 
     # 4. Schema discovery (also detects the work project — see SGR prompt)
-    from uuid import UUID as _UUID
-    from agent_memory_mcp.db import queries as _dbq
-    from agent_memory_mcp.db import queries_labels as _dbql
-    from agent_memory_mcp.db.engine import async_engine as _eng
-
-    _domain = None
-    try:
-        _domain = await _dbq.get_domain(_eng, _UUID(domain_id))
-    except Exception:
-        pass
-    _title = (_domain or {}).get("display_name") or (_domain or {}).get("channel_name") or ""
-
-    try:
-        discovery = SchemaDiscovery()
-        sd_out = await asyncio.to_thread(
-            discovery.run, messages=enriched, domain_id=domain_id, chat_title=_title
-        )
-        schema_result = sd_out["result"]
-        stats.schema_discovered = True
-        stats.domain_type = schema_result.detected_domain
-        log.info("schema_discovery_done", domain_type=schema_result.detected_domain)
-    except Exception as exc:
-        log.error("schema_discovery_failed", error=str(exc))
-        stats.errors.append(f"Schema discovery failed: {exc}")
-        # Use empty schema as fallback
-        schema_result = SchemaDiscoveryResult(
-            schema=DomainSchema(domain_type="other"),
-            detected_domain="other",
-            sample_size=0,
-        )
-
-    # Persist the detected work project as a label on this chat (automatic
-    # classification at ingest — no separate pass). Best-effort.
-    if _domain and getattr(schema_result, "project", ""):
-        try:
-            label_id = await _dbql.upsert_label(
-                _eng, _domain["owner_id"], "project", schema_result.project
-            )
-            await _dbql.set_domain_project_label(
-                _eng, _UUID(domain_id), label_id, confidence=0.8, source="content"
-            )
-            log.info("project_label_set", domain_id=domain_id, project=schema_result.project)
-        except Exception:
-            log.warning("project_label_failed", domain_id=domain_id, exc_info=True)
+    schema_result = await discover_schema(enriched, domain_id, stats)
 
     schema = schema_result.schema
 

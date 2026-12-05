@@ -1373,6 +1373,8 @@ async def get_domains_needing_pipeline(engine: AsyncEngine) -> list[dict]:
         .where(
             domains.c.is_active.is_(True),
             has_messages > 0,
+            # A finished chunked backfill is final even with 0 entities.
+            domains.c.pipeline_done_at.is_(None),
             # No schema OR schema exists but 0 entities extracted
             (has_schema == 0) | (
                 (has_schema > 0) & (func.coalesce(domains.c.entity_count, 0) == 0)
