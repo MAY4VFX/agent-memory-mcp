@@ -47,7 +47,7 @@ class RunDomainTests(unittest.IsolatedAsyncioTestCase):
             seen_cursors.append(p.get("cursor"))
             return pages.pop(0)
 
-        stats = SimpleNamespace(entities_extracted=3, relations_extracted=1)
+        stats = SimpleNamespace(entities_extracted=3, relations_extracted=1, errors=[])
         with patch.object(pb, "async_engine", engine), \
              patch.object(pb, "_rows", fake_rows), \
              patch.object(pb, "_ensure_schema", AsyncMock(return_value=object())), \
@@ -71,6 +71,43 @@ class RunDomainTests(unittest.IsolatedAsyncioTestCase):
             done = await pb.run_domain({"id": "d", "channel_id": 1, "pipeline_cursor": 7}, lambda: False)
         self.assertFalse(done)
         self.assertEqual(engine.log, [])  # nothing reset or finished
+
+
+class LlmOutageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_extraction_does_not_advance(self) -> None:
+        engine = _Engine()
+
+        async def fake_rows(stmt, **p):
+            return _msgs([201, 202])
+
+        stats = SimpleNamespace(entities_extracted=0, relations_extracted=0,
+                                errors=["Extraction failed: all 3 extraction batches failed: 402"])
+        with patch.object(pb, "async_engine", engine), \
+             patch.object(pb, "_rows", fake_rows), \
+             patch.object(pb, "_ensure_schema", AsyncMock(return_value=object())), \
+             patch("agent_memory_mcp.pipeline.pipelines.run_incremental_ingestion",
+                   AsyncMock(return_value=stats)), \
+             patch("agent_memory_mcp.models.messages.pg_row_to_processed", lambda r, c: r):
+            with self.assertRaises(pb.ExtractionUnavailable):
+                await pb.run_domain({"id": "d", "channel_id": 1, "pipeline_cursor": 200}, lambda: True)
+        self.assertEqual(engine.log, [])  # cursor untouched
+
+
+class ExtractorAllFailedTests(unittest.TestCase):
+    def test_all_batches_failed_raises(self) -> None:
+        from agent_memory_mcp.pipeline.components.entity_extractor import EntityExtractor
+
+        ex = EntityExtractor()
+
+        async def boom(*a, **k):
+            raise RuntimeError("Insufficient Balance")
+
+        ex._extract_batch = boom
+        threads = [SimpleNamespace() for _ in range(3)]
+        schema = SimpleNamespace(entity_types=[], relation_types=[])
+        with self.assertRaises(RuntimeError):
+            import asyncio
+            asyncio.run(ex._extract_all(threads, schema, "d"))
 
 
 class SttPauseTests(unittest.TestCase):

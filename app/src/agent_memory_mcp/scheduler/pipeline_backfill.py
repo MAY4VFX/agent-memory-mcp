@@ -118,6 +118,13 @@ async def _ensure_schema(domain: dict):
     return s
 
 
+class ExtractionUnavailable(Exception):
+    """Entity extraction failed as a whole (LLM down / no balance): wait, don't advance."""
+
+
+EXTRACTION_RETRY_SEC = 900
+
+
 async def run_domain(domain: dict, is_running) -> bool:
     """Advance one source chunk by chunk. True when finished."""
     from agent_memory_mcp.models.messages import pg_row_to_processed
@@ -142,6 +149,9 @@ async def run_domain(domain: dict, is_running) -> bool:
             return True
         processed = [pg_row_to_processed(r, domain["channel_id"]) for r in chunk]
         stats = await run_incremental_ingestion(processed, str(did), schema)
+        if any(e.startswith("Extraction failed") for e in stats.errors):
+            # Advancing now would mark this history indexed without a graph.
+            raise ExtractionUnavailable(next(e for e in stats.errors if e.startswith("Extraction failed"))[:300])
         cursor = chunk[-1]["telegram_msg_id"]
         async with async_engine.begin() as conn:
             await conn.execute(_ADVANCE, {
@@ -187,6 +197,10 @@ async def loop(is_running) -> None:
                 await asyncio.sleep(60)
                 continue
             await run_domain(dict(row), is_running)
+        except ExtractionUnavailable as e:
+            # LLM outage: not this chunk's fault — no skip counting, just wait.
+            log.warning("pipeline_backfill_waiting_for_llm", domain_id=str(row["id"]), error=str(e))
+            await asyncio.sleep(EXTRACTION_RETRY_SEC)
         except Exception:
             log.exception("pipeline_backfill_error")
             if row is not None:

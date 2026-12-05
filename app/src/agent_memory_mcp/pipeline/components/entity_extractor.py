@@ -68,6 +68,7 @@ class EntityExtractor:
         all_entities: list[BaseEntity] = []
         all_relations: list[BaseRelation] = []
 
+        failed = [r for r in results if isinstance(r, Exception)]
         for i, result in enumerate(results):
             if isinstance(result, Exception):
                 log.error("extraction_batch_failed", batch=i, error=str(result))
@@ -75,6 +76,11 @@ class EntityExtractor:
             ents, rels = result
             all_entities.extend(ents)
             all_relations.extend(rels)
+        if batches and len(failed) == len(batches):
+            # Every batch failed — the LLM is down / out of balance, not "no
+            # entities here". Say so, so callers that can wait (the chunked
+            # backfill) don't record an empty result as done.
+            raise RuntimeError(f"all {len(batches)} extraction batches failed: {failed[0]}")
 
         log.info(
             "extraction_done",
