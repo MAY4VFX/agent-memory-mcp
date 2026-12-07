@@ -21,6 +21,14 @@ class SignedUrlTests(unittest.TestCase):
         self.assertFalse(M.verify("abc", exp + 1, sig))
         self.assertFalse(M.verify("abc", exp, "0" * 64))
 
+    def test_lan_url_same_signature_or_none(self) -> None:
+        url, exp = M.signed_url("abc")
+        with patch.object(M.settings, "lan_base_url", "http://10.0.0.5:8005/"):
+            lan = M.lan_url("abc", exp)
+        self.assertEqual(lan, "http://10.0.0.5:8005" + url[url.index("/api/"):])
+        with patch.object(M.settings, "lan_base_url", ""):
+            self.assertIsNone(M.lan_url("abc", exp))
+
     def test_expired_fails(self) -> None:
         exp = int(time.time()) - 1
         self.assertFalse(M.verify("abc", exp, M.sign("abc", exp)))

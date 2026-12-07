@@ -874,6 +874,8 @@ async def get_media(message_id: str, ctx: Context = None):
     can see. Any other file (video, round video, voice, audio, document, big
     image) comes as `download_url`, valid 15 minutes, streamed from Telegram —
     download it with your own tools (curl, ffmpeg for frames, pdftotext…).
+    If `lan_download_url` is present and you run in the server's local network,
+    download that one instead: the public link can stall halfway.
     After analysing, call save_media_analysis so the result is searchable.
 
     Args:
@@ -912,6 +914,8 @@ async def get_media(message_id: str, ctx: Context = None):
         return [_ok(info, credits_used=1), Image(data=data, format=fmt)]
     url, exp = M.signed_url(message_id)
     info.update(download_url=url, expires_at=exp)
+    if lan := M.lan_url(message_id, exp):
+        info["lan_download_url"] = lan
     return _ok(info, credits_used=1)
 
 

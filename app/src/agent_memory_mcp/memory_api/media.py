@@ -90,10 +90,19 @@ def sign(message_id: str, exp: int) -> str:
     return hmac.new(_key(), f"{message_id}:{exp}".encode(), hashlib.sha256).hexdigest()
 
 
+def _media_path(message_id: str, exp: int) -> str:
+    return f"/api/v1/media/{message_id}?exp={exp}&sig={sign(message_id, exp)}"
+
+
 def signed_url(message_id: str, ttl: int = _URL_TTL) -> tuple[str, int]:
     exp = int(time.time()) + ttl
-    base = settings.public_base_url.rstrip("/")
-    return f"{base}/api/v1/media/{message_id}?exp={exp}&sig={sign(message_id, exp)}", exp
+    return settings.public_base_url.rstrip("/") + _media_path(message_id, exp), exp
+
+
+def lan_url(message_id: str, exp: int) -> str | None:
+    """The same signed link through the local network, or None if not configured."""
+    base = settings.lan_base_url.rstrip("/")
+    return base + _media_path(message_id, exp) if base else None
 
 
 def verify(message_id: str, exp: int, sig: str) -> bool:

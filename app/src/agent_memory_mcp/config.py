@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     pipeline_index_days: int = 30
     # Agent-side media (get_media signed links, issue #30 step 3)
     public_base_url: str = "https://agent.ai-vfx.com"
+    # Same links via the local network, for agents next to the server: the
+    # public edge stalls after ~16 KB from Russia. Empty = no LAN link.
+    lan_base_url: str = ""
     media_download_max_mb: int = 4000
 
     # --- Reranker (TEI) ---
